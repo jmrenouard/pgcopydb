@@ -2,6 +2,19 @@
 
 [![Documentation Status](https://readthedocs.org/projects/pgcopydb/badge/?version=latest)](https://pgcopydb.readthedocs.io/en/latest/?badge=latest)
 
+## Advanced Features Branch — Integrated PRs, Sources & Authors
+
+This `advanced-features` branch is built on top of [`dimitri/pgcopydb` `main`](https://github.com/dimitri/pgcopydb) (`a6a0de1`, authored by **Dimitri Fontaine** ([@dimitri](https://github.com/dimitri)) and upstream contributors) and merges the following pull requests, fork features, and RHEL packaging:
+
+| PR / Source | Author(s) | Scope & Summary |
+| --- | --- | --- |
+| Upstream base: [`dimitri/pgcopydb` `main`](https://github.com/dimitri/pgcopydb) (`a6a0de1`) | **Dimitri Fontaine** ([@dimitri](https://github.com/dimitri)) & upstream contributors | Core `pgcopydb` base copy, 2-process SQLite CDC, and flex/bison TOC parser. |
+| [`dimitri/pgcopydb#1040`](https://github.com/dimitri/pgcopydb/pull/1040) — [`jmrenouard/pgcopydb` (`fix/version-parsing-3-digits`)](https://github.com/jmrenouard/pgcopydb/tree/fix/version-parsing-3-digits), fixes [`#1037`](https://github.com/dimitri/pgcopydb/issues/1037) | **Jean-Marie Renouard** ([@jmrenouard](https://github.com/jmrenouard)) | Support 3-component PostgreSQL version strings (e.g. `16.14.0` EnterpriseDB EPAS, `18.3.10`, `9.6.24`) in `parse_dotted_version_string()` + unit test `tests/unit/script/12-version-parsing.sh`. |
+| [`dimitri/pgcopydb#1041`](https://github.com/dimitri/pgcopydb/pull/1041) — [`ydixken/pgcopydb` (`fix/list-progress-bytes`)](https://github.com/ydixken/pgcopydb/tree/fix/list-progress-bytes) | **Yannick Dixken** ([@ydixken](https://github.com/ydixken)) | Count table bytes from `s_table_size` joined with `s_table` in `pgcopydb list progress` while preserving read-only catalog opening (`#1067`) + `tests/pagila-multi-steps/copydb.sh` check. |
+| [`planetscale/pgcopydb`](https://github.com/planetscale/pgcopydb) ([`v0.21.0`](https://github.com/planetscale/pgcopydb/releases/tag/v0.21.0)) | **PlanetScale** contributors (Hirad Pourtahmasbi, Chris Munns, Matthew Blewitt, Eric B. Ridge, Daniel Sutton, Henry Snopek, Josh Gross, Ken Barber, DmitriiAn) | Full PlanetScale feature set (`--defer-indexes`, `--defer-analyze`, `--defer-validate-fks`, FK `NOT VALID` retry, `--skip-publications`, `--skip-row-security`, `--skip-xid-check`, `--restore-tolerance`, `--skip-large-objects`, `[exclude-event-trigger]`, `pg_dump --exclude-table`, extension-owned object filtering, `target_state`, COPY/VACUUM/follow reconnect retries, CDC `ld_prune` options `--prune-threshold` / `--prune-min-age` / `--max-replaydb-size`, `float8` precision, `json`/`jsonb` `REPLICA IDENTITY FULL` casts) + all 22 PlanetScale test suites and regression tests `13-split-resume.sh` and `14-cli-bytes-parsing.sh`. |
+| [`dimitri/pgcopydb#1095`](https://github.com/dimitri/pgcopydb/pull/1095) — [`igo-git/pgcopydb` (`ifedorov/fix_summary_18`)](https://github.com/igo-git/pgcopydb/tree/ifedorov/fix_summary_18) | **Igor Fedorov** ([@igo-git](https://github.com/igo-git)) | Fix multiplied `transmitted bytes` and `copy duration` in the per-table summary when tables are split via `--split-tables-larger-than` + unit test `tests/unit/script/15-split-summary-bytes.sh`. |
+| RHEL 8 & RHEL 9 Packaging — [`jmrenouard/pgcopydb` (`advanced-features`)](https://github.com/jmrenouard/pgcopydb/tree/advanced-features) | **Jean-Marie Renouard** ([@jmrenouard](https://github.com/jmrenouard)) | Docker build definitions and scripts (`Dockerfile.rhel8`, `Dockerfile.rhel9`, `build_rhel8.sh`, `build_rhel9.sh`) and pre-built verified x86_64 binaries (`pgcopydb-rhel8`, `pgcopydb-rhel9`). |
+
 ## Introduction
 
 pgcopydb is a tool that automates running `pg_dump | pg_restore` between two
