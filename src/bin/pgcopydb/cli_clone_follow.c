@@ -81,6 +81,7 @@
 	"  --use-copy-binary             Use the COPY BINARY format for COPY operations\n" \
 	"  --prune-threshold             Max size of applied CDC files to retain (e.g. 10GB, 0 to disable)\n" \
 	"  --prune-min-age               Min age before applied CDC files can be deleted (e.g. 15m, 2h)\n" \
+	"  --max-replaydb-size           Max size of the CDC replay SQLite database (e.g. 1GB)\n" \
 	"  --all-databases               Clone all databases found on the source instance\n" \
 
 CommandLine clone_command =
@@ -126,7 +127,8 @@ CommandLine follow_command =
 		"  --origin                      Use this Postgres replication origin node name\n"
 		"  --endpos                      Stop replaying changes when reaching this LSN\n"
 		"  --prune-threshold             Max size of applied CDC files to retain (e.g. 10GB, 0 to disable)\n"
-		"  --prune-min-age               Min age before applied CDC files can be deleted (e.g. 15m, 2h)\n",
+		"  --prune-min-age               Min age before applied CDC files can be deleted (e.g. 15m, 2h)\n"
+		"  --max-replaydb-size           Max size of the CDC replay SQLite database (e.g. 1GB)\n",
 		cli_copy_db_getopts,
 		cli_follow);
 

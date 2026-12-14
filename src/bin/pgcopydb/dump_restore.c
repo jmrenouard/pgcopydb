@@ -996,6 +996,32 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
 	}
 
 	/*
+	 * Skip EVENT TRIGGER and COMMENT ON EVENT TRIGGER entries named in
+	 * [exclude-event-trigger]. Archive TOC restoreListName includes the owner
+	 * suffix, so match item->name directly against the configured list.
+	 */
+	if (!skip &&
+		(item->desc == ARCHIVE_TAG_EVENT_TRIGGER ||
+		 (item->isCompositeTag &&
+		  item->tagKind == ARCHIVE_TAG_KIND_COMMENT &&
+		  item->objectType == ARCHIVE_TAG_EVENT_TRIGGER)))
+	{
+		SourceFilterEventTriggerList *excl =
+			&(specs->filters.excludeEventTriggerList);
+
+		for (int i = 0; i < excl->count; i++)
+		{
+			if (streq(item->name, excl->array[i].evtname))
+			{
+				skip = true;
+				log_debug("Skipping excluded EVENT TRIGGER \"%s\"",
+						  item->name);
+				break;
+			}
+		}
+	}
+
+	/*
 	 * In schemas-only mode (first pass when --requirements is used), skip all
 	 * non-SCHEMA archive entries so that only CREATE SCHEMA statements reach
 	 * pg_restore.  This guarantees extension namespaces exist before

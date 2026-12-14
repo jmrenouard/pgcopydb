@@ -702,13 +702,13 @@ summary_table_count_parts_done(DatabaseCatalog *catalog,
 	SourceTable *table = tableSpecs->sourceTable;
 
 	char *sql =
-		"select count(s.oid) "
+		"select count(*) "
 		" from s_table t "
 		"      join s_table_part p on t.oid = p.oid "
 		"      left join summary s "
 		"             on s.tableoid = p.oid "
 		"            and s.partnum = p.partnum "
-		"where tableoid = $1 "
+		"where s.tableoid = $1 "
 		"  and s.pid > 0 and s.done_time_epoch > 0";
 
 	if (!semaphore_lock(&(catalog->sema)))

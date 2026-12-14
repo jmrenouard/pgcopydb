@@ -33,6 +33,7 @@ CommandLine snapshot_command =
 		"  --dir                         Work directory to use\n"
 		"  --follow                      Implement logical decoding to replay changes\n"
 		"  --plugin                      Output plugin to use (pgoutput, test_decoding, wal2json)\n"
+		"  --publication                 Publication to use with the pgoutput plugin\n"
 		"  --wal2json-numeric-as-string  Print numeric data type as string when using wal2json output plugin\n"
 		"  --slot-name                   Use this Postgres replication slot name\n",
 		cli_create_snapshot_getopts,
@@ -52,6 +53,7 @@ cli_create_snapshot_getopts(int argc, char **argv)
 		{ "dir", required_argument, NULL, 'D' },
 		{ "follow", no_argument, NULL, 'f' },
 		{ "plugin", required_argument, NULL, 'p' },
+		{ "publication", required_argument, NULL, 1003 },
 		{ "wal2json-numeric-as-string", no_argument, NULL, 'w' },
 		{ "slot-name", required_argument, NULL, 's' },
 		{ "version", no_argument, NULL, 'V' },
@@ -117,6 +119,15 @@ cli_create_snapshot_getopts(int argc, char **argv)
 				options.slot.plugin = OutputPluginFromString(optarg);
 				log_trace("--plugin %s",
 						  OutputPluginToString(options.slot.plugin));
+				break;
+			}
+
+			case 1003:      /* --publication: pgoutput publication name */
+			{
+				strlcpy(options.slot.publicationName, optarg,
+						sizeof(options.slot.publicationName));
+				options.slot.publicationAutoManaged = false;
+				log_trace("--publication %s", options.slot.publicationName);
 				break;
 			}
 
@@ -230,7 +241,7 @@ cli_create_snapshot_getopts(int argc, char **argv)
 	}
 
 	/* make sure we have all we need, even after using default values */
-	if (createSNoptions.follow)
+	if (options.follow)
 	{
 		if (options.slot.plugin == STREAM_PLUGIN_UNKNOWN ||
 			IS_EMPTY_STRING_BUFFER(options.slot.slotName))

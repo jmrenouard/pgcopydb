@@ -8167,11 +8167,18 @@ catalog_update_sequence_values(DatabaseCatalog *catalog, SourceSequence *seq)
 		"   set last_value = $1, isCalled = $2 "
 		" where nspname = $3 and relname = $4";
 
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
 	SQLiteQuery query = { 0 };
 
 	if (!catalog_sql_prepare(db, sql, &query))
 	{
 		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
 		return false;
 	}
 
@@ -8188,6 +8195,7 @@ catalog_update_sequence_values(DatabaseCatalog *catalog, SourceSequence *seq)
 	if (!catalog_sql_bind(&query, params, count))
 	{
 		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
 		return false;
 	}
 
@@ -8195,8 +8203,11 @@ catalog_update_sequence_values(DatabaseCatalog *catalog, SourceSequence *seq)
 	if (!catalog_sql_execute_once(&query))
 	{
 		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
 		return false;
 	}
+
+	(void) semaphore_unlock(&(catalog->sema));
 
 	return true;
 }

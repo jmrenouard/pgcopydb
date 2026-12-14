@@ -760,6 +760,7 @@ cli_copy_db_getopts(int argc, char **argv)
 		{ "defer-validate-fks", no_argument, NULL, 1012 },
 		{ "prune-threshold", required_argument, NULL, 1014 },
 		{ "prune-min-age", required_argument, NULL, 1015 },
+		{ "max-replaydb-size", required_argument, NULL, 1016 },
 		{ "skip-vacuum", no_argument, NULL, 'U' },
 		{ "skip-analyze", no_argument, NULL, 'a' },
 		{ "skip-db-properties", no_argument, NULL, 'g' },
@@ -1119,6 +1120,20 @@ cli_copy_db_getopts(int argc, char **argv)
 				log_trace("--prune-min-age %s (%ds)",
 						  options.pruneMinAgePretty,
 						  options.pruneMinAgeSeconds);
+				break;
+			}
+
+			case 1016:      /* --max-replaydb-size */
+			{
+				if (!parse_pretty_printed_bytes(optarg,
+												&(options.maxReplayDBSize)))
+				{
+					log_fatal("Failed to parse --max-replaydb-size \"%s\"",
+							  optarg);
+					++errors;
+				}
+				log_trace("--max-replaydb-size %llu",
+						  (unsigned long long) options.maxReplayDBSize);
 				break;
 			}
 

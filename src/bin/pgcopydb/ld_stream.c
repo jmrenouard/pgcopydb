@@ -1359,14 +1359,30 @@ streamWrite(LogicalStreamContext *context)
 			!IS_EMPTY_STRING_BUFFER(specs->outputDB->dbfile))
 		{
 			struct stat st = { 0 };
+			uint64_t outputBytes = 0;
 
-			if (stat(specs->outputDB->dbfile, &st) == 0 &&
-				(uint64_t) st.st_size >= specs->maxReplayDBSize)
+			if (stat(specs->outputDB->dbfile, &st) == 0)
+			{
+				outputBytes += (uint64_t) st.st_size;
+
+				char walFile[MAXPGPATH] = { 0 };
+				struct stat walSt = { 0 };
+
+				sformat(walFile, sizeof(walFile), "%s-wal",
+						specs->outputDB->dbfile);
+
+				if (stat(walFile, &walSt) == 0)
+				{
+					outputBytes += (uint64_t) walSt.st_size;
+				}
+			}
+
+			if (outputBytes >= specs->maxReplayDBSize)
 			{
 				log_info("outputDB \"%s\" reached %lld bytes "
 						 "(threshold %llu bytes), rotating",
 						 specs->outputDB->dbfile,
-						 (long long) st.st_size,
+						 (long long) outputBytes,
 						 (unsigned long long) specs->maxReplayDBSize);
 
 				/* nothing may stay uncommitted in the file we are leaving */

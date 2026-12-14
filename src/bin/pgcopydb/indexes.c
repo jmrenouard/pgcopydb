@@ -868,11 +868,31 @@ copydb_copy_all_indexes(CopyDataSpec *specs)
 	 * Start the index supervisor. When --defer-indexes --follow, track the
 	 * supervisor PID so we can wait specifically for it without accidentally
 	 * reaping the follow process via waitpid(-1).
+	 *
+	 * Close open catalog handles across fork() so the child supervisor never
+	 * inherits a live sqlite3* handle from the parent process.
 	 */
 	pid_t supervisorPID = 0;
 	bool trackPID = specs->deferIndexes && specs->follow;
+	bool hadOpenCatalog = (sourceDB->db != NULL);
+
+	if (hadOpenCatalog && !catalog_close_from_specs(specs))
+	{
+		/* errors have already been logged */
+		return false;
+	}
 
 	if (!copydb_start_index_supervisor(specs, trackPID ? &supervisorPID : NULL))
+	{
+		/* errors have already been logged */
+		if (hadOpenCatalog)
+		{
+			(void) catalog_open_from_specs(specs);
+		}
+		return false;
+	}
+
+	if (hadOpenCatalog && !catalog_open_from_specs(specs))
 	{
 		/* errors have already been logged */
 		return false;

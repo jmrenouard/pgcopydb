@@ -59,7 +59,7 @@ cdc_file_is_eligible(uint64_t fileLSN,
 					 time_t now,
 					 int minAgeSeconds)
 {
-	return fileLSN < replayLSN &&
+	return fileLSN <= replayLSN &&
 		   difftime(now, fileMtime) >= minAgeSeconds;
 }
 
@@ -277,7 +277,7 @@ cdc_prune_loop(struct StreamSpecs *specs)
 			"select id, filename, endpos, coalesce(done_time_epoch, 0) "
 			"  from cdc_files "
 			" where done_time_epoch is not null "
-			"   and endpos < $1 "
+			"   and endpos <= $1 "
 			" order by id";
 
 		sqlite3_stmt *ppStmt = NULL;
@@ -321,7 +321,7 @@ cdc_prune_loop(struct StreamSpecs *specs)
 
 			uint64_t fileLSN = InvalidXLogRecPtr;
 
-			if (!parseLSN(endposStr, &fileLSN) || fileLSN >= replayLSN)
+			if (!parseLSN(endposStr, &fileLSN) || fileLSN > replayLSN)
 			{
 				continue;
 			}

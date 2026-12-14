@@ -621,11 +621,15 @@ stream_apply_replaydb(StreamSpecs *specs, StreamApplyContext *context)
 			 * right as the source went idle could stay unconfirmed (and
 			 * replay_lsn stay stale) for as long as the source stays idle.
 			 */
-			if (context->pendingTxnCount > 0 &&
-				!stream_apply_flush_pipeline(context))
+			if (context->pendingTxnCount > 0)
 			{
-				success = false;
-				goto done;
+				if (!stream_apply_flush_pipeline(context))
+				{
+					success = false;
+					goto done;
+				}
+
+				(void) stream_apply_sync_sentinel(context, false);
 			}
 
 			/*

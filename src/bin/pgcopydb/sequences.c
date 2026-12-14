@@ -21,6 +21,14 @@
 #include "summary.h"
 
 
+typedef struct CollectSequenceArray
+{
+	int count;
+	int capacity;
+	SourceSequence *array;
+} CollectSequenceArray;
+
+static bool copydb_collect_sequences_hook(void *ctx, SourceSequence *seq);
 static bool copydb_prepare_sequence_specs_hook(void *ctx, SourceSequence *seq);
 static bool copydb_copy_all_sequences_hook(void *ctx, SourceSequence *seq);
 
@@ -78,19 +86,53 @@ copydb_prepare_sequence_specs(CopyDataSpec *specs, PGSQL *pgsql, bool reset)
 	log_info("Fetching information for %lld sequences",
 			 (long long) count.sequences);
 
+	CollectSequenceArray seqList = { 0 };
+
+	if (count.sequences > 0)
+	{
+		seqList.capacity = (int) count.sequences;
+		seqList.array = (SourceSequence *) calloc(seqList.capacity,
+												  sizeof(SourceSequence));
+
+		if (seqList.array == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+
+		/*
+		 * Collect sequence definitions first so the s_seq SELECT statement is
+		 * finalized before copydb_prepare_sequence_specs_hook runs Postgres
+		 * queries and UPDATE s_seq on the same SQLite database.
+		 */
+		if (!catalog_iter_s_seq(sourceDB,
+								&seqList,
+								&copydb_collect_sequences_hook))
+		{
+			log_error("Failed to iterate over our internal sequence catalogs, "
+					  "see above for details");
+			free(seqList.array);
+			return false;
+		}
+	}
+
 	PrepareSequenceContext context = {
 		.pgsql = pgsql,
 		.sourceDB = sourceDB
 	};
 
-	if (!catalog_iter_s_seq(sourceDB,
-							&context,
-							&copydb_prepare_sequence_specs_hook))
+	for (int i = 0; i < seqList.count; i++)
 	{
-		log_error("Failed to prepare our internal sequence catalogs, "
-				  "see above for details");
-		return false;
+		if (!copydb_prepare_sequence_specs_hook(&context, &(seqList.array[i])))
+		{
+			log_error("Failed to prepare our internal sequence catalogs, "
+					  "see above for details");
+			free(seqList.array);
+			return false;
+		}
 	}
+
+	free(seqList.array);
 
 	if (reset)
 	{
@@ -130,7 +172,38 @@ copydb_prepare_sequence_specs(CopyDataSpec *specs, PGSQL *pgsql, bool reset)
 
 
 /*
- * copydb_prepare_sequence_specs_hook is an iterator callback function.
+ * copydb_collect_sequences_hook copies each SourceSequence into an in-memory
+ * array so the catalog iterator closes before updates begin.
+ */
+static bool
+copydb_collect_sequences_hook(void *ctx, SourceSequence *seq)
+{
+	CollectSequenceArray *seqList = (CollectSequenceArray *) ctx;
+
+	if (seqList->count >= seqList->capacity)
+	{
+		int newCap = seqList->capacity > 0 ? seqList->capacity * 2 : 16;
+		SourceSequence *newArr = (SourceSequence *) realloc(
+			seqList->array, newCap * sizeof(SourceSequence));
+
+		if (newArr == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+
+		seqList->array = newArr;
+		seqList->capacity = newCap;
+	}
+
+	seqList->array[seqList->count++] = *seq;
+
+	return true;
+}
+
+
+/*
+ * copydb_prepare_sequence_specs_hook is a per-sequence helper.
  */
 static bool
 copydb_prepare_sequence_specs_hook(void *ctx, SourceSequence *seq)
