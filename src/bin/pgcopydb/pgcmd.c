@@ -452,7 +452,8 @@ pg_dump_db(PostgresPaths *pgPaths,
 	}
 
 	/* apply [exclude-table] filtering */
-	char excludeTableNames[PG_CMD_MAX_ARG][PG_NAMEDATALEN_FQ];
+	char *excludeTableNames[PG_CMD_MAX_ARG] = { 0 };
+	int excludeTableCount = 0;
 
 	for (int i = 0; i < filters->excludeTableList.count; i++)
 	{
@@ -464,14 +465,50 @@ pg_dump_db(PostgresPaths *pgPaths,
 			log_error("Failed to call pg_dump, too many exclude-table "
 					  "entries: argsIndex %d > %d",
 					  argsIndex + 2, PG_CMD_MAX_ARG);
+			for (int j = 0; j < excludeTableCount; j++)
+			{
+				free(excludeTableNames[j]);
+			}
 			return false;
 		}
 
-		sformat(excludeTableNames[i], PG_NAMEDATALEN_FQ, "%s.%s",
-				nspname, relname);
+		char *escNsp = pgsql_escape_identifier(NULL, nspname);
+		char *escRel = pgsql_escape_identifier(NULL, relname);
+
+		if (escNsp == NULL || escRel == NULL)
+		{
+			free(escNsp);
+			free(escRel);
+			for (int j = 0; j < excludeTableCount; j++)
+			{
+				free(excludeTableNames[j]);
+			}
+			return false;
+		}
+
+		size_t fqLen = strlen(escNsp) + 1 + strlen(escRel) + 1;
+		excludeTableNames[excludeTableCount] = (char *) malloc(fqLen);
+
+		if (excludeTableNames[excludeTableCount] == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			free(escNsp);
+			free(escRel);
+			for (int j = 0; j < excludeTableCount; j++)
+			{
+				free(excludeTableNames[j]);
+			}
+			return false;
+		}
+
+		sformat(excludeTableNames[excludeTableCount], fqLen, "%s.%s",
+				escNsp, escRel);
+
+		free(escNsp);
+		free(escRel);
 
 		args[argsIndex++] = "--exclude-table";
-		args[argsIndex++] = excludeTableNames[i];
+		args[argsIndex++] = excludeTableNames[excludeTableCount++];
 	}
 
 	args[argsIndex++] = "--file";
@@ -502,6 +539,11 @@ pg_dump_db(PostgresPaths *pgPaths,
 	}
 
 	(void) execute_subprogram(&program);
+
+	for (int j = 0; j < excludeTableCount; j++)
+	{
+		free(excludeTableNames[j]);
+	}
 
 	/* make sure to reset the environment PGPASSWORD if we edited it */
 	if (pgpassword_found_in_env &&

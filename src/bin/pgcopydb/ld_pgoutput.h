@@ -71,6 +71,7 @@ typedef struct PgoutputRelationCache
 typedef struct PgoutputColumn
 {
 	char name[PG_NAMEDATALEN];
+	uint32_t typeOID;
 	char status;
 	char *value;                    /* malloc'd; non-NULL only when status='t' */
 } PgoutputColumn;

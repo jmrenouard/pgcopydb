@@ -31,7 +31,7 @@
 
 
 #define CDC_PRUNE_CYCLE_SECONDS 30
-#define CDC_PRUNE_MAX_FILES 16384
+#define CDC_PRUNE_INITIAL_CAP 64
 
 
 typedef struct CDCPruneEntry
@@ -59,8 +59,87 @@ cdc_file_is_eligible(uint64_t fileLSN,
 					 time_t now,
 					 int minAgeSeconds)
 {
-	return fileLSN <= replayLSN &&
+	return fileLSN < replayLSN &&
 		   difftime(now, fileMtime) >= minAgeSeconds;
+}
+
+
+/*
+ * stat_sqlite_file_with_sidecars adds the file sizes (and tracks the latest
+ * mtime and file count) for path and its SQLite -wal / -shm sidecars.
+ */
+static void
+stat_sqlite_file_with_sidecars(const char *path,
+							   uint64_t *bytes,
+							   time_t *mtime,
+							   bool *hasMtime,
+							   int *fileCount)
+{
+	if (IS_EMPTY_STRING_BUFFER(path))
+	{
+		return;
+	}
+
+	const char *suffixes[] = { "", "-wal", "-shm" };
+
+	for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++)
+	{
+		char candidate[MAXPGPATH] = { 0 };
+		struct stat st = { 0 };
+
+		if (strlen(path) + strlen(suffixes[i]) >= sizeof(candidate))
+		{
+			continue;
+		}
+
+		sformat(candidate, sizeof(candidate), "%s%s", path, suffixes[i]);
+
+		if (stat(candidate, &st) == 0)
+		{
+			*bytes += (uint64_t) st.st_size;
+
+			if (!*hasMtime || st.st_mtime > *mtime)
+			{
+				*mtime = st.st_mtime;
+				*hasMtime = true;
+			}
+
+			(*fileCount)++;
+		}
+	}
+}
+
+
+/*
+ * unlink_sqlite_file_with_sidecars removes path and its SQLite -wal / -shm
+ * sidecar files when present.
+ */
+static void
+unlink_sqlite_file_with_sidecars(const char *path)
+{
+	if (IS_EMPTY_STRING_BUFFER(path))
+	{
+		return;
+	}
+
+	const char *suffixes[] = { "", "-wal", "-shm" };
+
+	for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++)
+	{
+		char candidate[MAXPGPATH] = { 0 };
+
+		if (strlen(path) + strlen(suffixes[i]) >= sizeof(candidate))
+		{
+			continue;
+		}
+
+		sformat(candidate, sizeof(candidate), "%s%s", path, suffixes[i]);
+
+		if (file_exists(candidate) && !unlink_file(candidate))
+		{
+			log_warn("CDC prune: failed to delete %s: %m", candidate);
+		}
+	}
 }
 
 
@@ -107,23 +186,8 @@ find_oldest_entry(CDCPruneEntry *entries, int count,
 static bool
 prune_delete_pair(DatabaseCatalog *sourceDB, CDCPruneEntry *entry)
 {
-	if (!IS_EMPTY_STRING_BUFFER(entry->outputPath) &&
-		file_exists(entry->outputPath))
-	{
-		if (!unlink_file(entry->outputPath))
-		{
-			log_warn("CDC prune: failed to delete %s: %m", entry->outputPath);
-		}
-	}
-
-	if (!IS_EMPTY_STRING_BUFFER(entry->replayPath) &&
-		file_exists(entry->replayPath))
-	{
-		if (!unlink_file(entry->replayPath))
-		{
-			log_warn("CDC prune: failed to delete %s: %m", entry->replayPath);
-		}
-	}
+	unlink_sqlite_file_with_sidecars(entry->outputPath);
+	unlink_sqlite_file_with_sidecars(entry->replayPath);
 
 	if (!semaphore_lock(&(sourceDB->sema)))
 	{
@@ -244,7 +308,8 @@ cdc_prune_loop(struct StreamSpecs *specs)
 			continue;
 		}
 
-		CDCPruneEntry *entries = (CDCPruneEntry *) calloc(CDC_PRUNE_MAX_FILES,
+		int capacity = CDC_PRUNE_INITIAL_CAP;
+		CDCPruneEntry *entries = (CDCPruneEntry *) calloc(capacity,
 														  sizeof(CDCPruneEntry));
 
 		if (entries == NULL)
@@ -277,7 +342,7 @@ cdc_prune_loop(struct StreamSpecs *specs)
 			"select id, filename, endpos, coalesce(done_time_epoch, 0) "
 			"  from cdc_files "
 			" where done_time_epoch is not null "
-			"   and endpos <= $1 "
+			"   and endpos < $1 "
 			" order by id";
 
 		sqlite3_stmt *ppStmt = NULL;
@@ -295,18 +360,11 @@ cdc_prune_loop(struct StreamSpecs *specs)
 
 		int entryCount = 0;
 		uint64_t totalAppliedBytes = 0;
-		int rc;
+		bool queryOk = true;
+		int rc = SQLITE_OK;
 
 		while ((rc = sqlite3_step(ppStmt)) == SQLITE_ROW)
 		{
-			if (entryCount >= CDC_PRUNE_MAX_FILES)
-			{
-				log_warn("CDC prune: more than %d applied pairs found; "
-						 "excess pairs are not tracked for deletion",
-						 CDC_PRUNE_MAX_FILES);
-				break;
-			}
-
 			int rowId = sqlite3_column_int(ppStmt, 0);
 			const char *outputFile =
 				(const char *) sqlite3_column_text(ppStmt, 1);
@@ -321,9 +379,27 @@ cdc_prune_loop(struct StreamSpecs *specs)
 
 			uint64_t fileLSN = InvalidXLogRecPtr;
 
-			if (!parseLSN(endposStr, &fileLSN) || fileLSN > replayLSN)
+			if (!parseLSN(endposStr, &fileLSN) || fileLSN >= replayLSN)
 			{
 				continue;
+			}
+
+			if (entryCount >= capacity)
+			{
+				int newCapacity = capacity * 2;
+				CDCPruneEntry *tmp = (CDCPruneEntry *)
+									 realloc(entries,
+											 newCapacity * sizeof(CDCPruneEntry));
+
+				if (tmp == NULL)
+				{
+					log_error(ALLOCATION_FAILED_ERROR);
+					queryOk = false;
+					break;
+				}
+
+				entries = tmp;
+				capacity = newCapacity;
 			}
 
 			char replayFile[MAXPGPATH] = { 0 };
@@ -332,29 +408,22 @@ cdc_prune_loop(struct StreamSpecs *specs)
 													 replayFile,
 													 sizeof(replayFile));
 
-			struct stat stOut = { 0 };
-			struct stat stReplay = { 0 };
 			uint64_t pairBytes = 0;
 			time_t pairMtime = doneEpoch;
+			bool hasMtime = false;
 			int fileCount = 0;
 
-			if (stat(outputFile, &stOut) == 0)
-			{
-				pairBytes += (uint64_t) stOut.st_size;
-				pairMtime = stOut.st_mtime;
-				fileCount++;
-			}
+			stat_sqlite_file_with_sidecars(outputFile,
+										   &pairBytes,
+										   &pairMtime,
+										   &hasMtime,
+										   &fileCount);
 
-			if (stat(replayFile, &stReplay) == 0)
-			{
-				pairBytes += (uint64_t) stReplay.st_size;
-
-				if (fileCount == 0 || stReplay.st_mtime > pairMtime)
-				{
-					pairMtime = stReplay.st_mtime;
-				}
-				fileCount++;
-			}
+			stat_sqlite_file_with_sidecars(replayFile,
+										   &pairBytes,
+										   &pairMtime,
+										   &hasMtime,
+										   &fileCount);
 
 			CDCPruneEntry *entry = &entries[entryCount++];
 
@@ -370,8 +439,21 @@ cdc_prune_loop(struct StreamSpecs *specs)
 			totalAppliedBytes += pairBytes;
 		}
 
+		if (queryOk && rc != SQLITE_DONE)
+		{
+			log_error("CDC prune: failed to step cdc_files query: %s",
+					  sqlite3_errmsg(db));
+			queryOk = false;
+		}
+
 		sqlite3_finalize(ppStmt);
 		(void) semaphore_unlock(&(sourceDB->sema));
+
+		if (!queryOk)
+		{
+			free(entries);
+			continue;
+		}
 
 		log_debug("CDC prune: found %d applied pairs, "
 				  "total %llu bytes (threshold %llu)",

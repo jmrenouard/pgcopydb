@@ -162,6 +162,7 @@ stream_apply_catchup(StreamSpecs *specs)
 	(void) pipeline_state_start(specs->sourceDB, "apply", context.previousLSN);
 
 	bool success = false;
+	bool setupOk = true;
 	int reconnectAttempt = 0;
 	time_t reconnectWindowStart = 0;
 
@@ -169,11 +170,14 @@ stream_apply_catchup(StreamSpecs *specs)
 	{
 		uint64_t attemptStartLSN = context.previousLSN;
 
-		success = stream_apply_replaydb(specs, &context);
-
-		if (success || asked_to_stop || asked_to_stop_fast || asked_to_quit)
+		if (setupOk)
 		{
-			break;
+			success = stream_apply_replaydb(specs, &context);
+
+			if (success || asked_to_stop || asked_to_stop_fast || asked_to_quit)
+			{
+				break;
+			}
 		}
 
 		bool isConnectionError =
@@ -189,7 +193,7 @@ stream_apply_catchup(StreamSpecs *specs)
 			break;
 		}
 
-		if (context.previousLSN > attemptStartLSN)
+		if (setupOk && context.previousLSN > attemptStartLSN)
 		{
 			reconnectWindowStart = 0;
 			reconnectAttempt = 0;
@@ -229,6 +233,9 @@ stream_apply_catchup(StreamSpecs *specs)
 
 		++reconnectAttempt;
 
+		uint64_t savedPreviousLSN = context.previousLSN;
+		uint64_t savedEndpos = context.endpos;
+
 		(void) stream_apply_cleanup(&context);
 
 		for (int s = 0; s < sleepSecs; s++)
@@ -247,12 +254,24 @@ stream_apply_catchup(StreamSpecs *specs)
 
 		memset(&context, 0, sizeof(context));
 
-		if (!stream_apply_setup(specs, &context))
+		setupOk = stream_apply_setup(specs, &context);
+
+		if (!setupOk)
 		{
 			log_warn("Target reconnect setup failed, will retry if budget remains");
 
-			/* restore previousLSN / connection error state for next iteration */
+			/*
+			 * Preserve previousLSN/endpos and mark connection bad so the next
+			 * iteration skips stream_apply_replaydb() and checks backoff.
+			 */
+			context.previousLSN = savedPreviousLSN;
+			context.endpos = savedEndpos;
 			context.applyPgConn.status = PG_CONNECTION_BAD;
+		}
+		else if (context.endpos == InvalidXLogRecPtr &&
+				 savedEndpos != InvalidXLogRecPtr)
+		{
+			context.endpos = savedEndpos;
 		}
 	}
 
@@ -1554,19 +1573,34 @@ stream_apply_txn_dml(StreamApplyContext *context, ReplayDBStmt *s)
 
 			if (sent == NULL)
 			{
+				char *escNspname =
+					pgsql_escape_identifier(applyPgConn, found->nspname);
+				char *escRelname =
+					pgsql_escape_identifier(applyPgConn, found->relname);
+
+				if (escNspname == NULL || escRelname == NULL)
+				{
+					free(escNspname);
+					free(escRelname);
+					return false;
+				}
+
 				char refreshSQL[BUFSIZE] = { 0 };
 
 				sformat(refreshSQL, sizeof(refreshSQL),
 						"REFRESH MATERIALIZED VIEW %s.%s",
-						s->nspname, s->relname);
+						escNspname, escRelname);
 
 				log_info("Refreshing materialized view %s.%s (xid %u)",
-						 s->nspname, s->relname, s->xid);
+						 escNspname, escRelname, s->xid);
+
+				free(escNspname);
+				free(escRelname);
 
 				if (!pgsql_execute(applyPgConn, refreshSQL))
 				{
-					log_error("Failed to queue REFRESH for %s.%s",
-							  s->nspname, s->relname);
+					log_error("Failed to queue REFRESH for \"%s\".\"%s\"",
+							  found->nspname, found->relname);
 					return false;
 				}
 

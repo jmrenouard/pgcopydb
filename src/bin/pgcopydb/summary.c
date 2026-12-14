@@ -4206,8 +4206,14 @@ summary_print_failure_report(CopyDataSpec *specs)
 
 	SQLiteQuery query = { 0 };
 
+	if (!semaphore_lock(&(sourceDB->sema)))
+	{
+		return false;
+	}
+
 	if (!catalog_sql_prepare(db, sql, &query))
 	{
+		(void) semaphore_unlock(&(sourceDB->sema));
 		log_error("Failed to prepare summary query");
 		return false;
 	}
@@ -4218,6 +4224,7 @@ summary_print_failure_report(CopyDataSpec *specs)
 	{
 		log_error("Failed to query summary counts");
 		(void) catalog_sql_finalize(&query);
+		(void) semaphore_unlock(&(sourceDB->sema));
 		return false;
 	}
 
@@ -4226,6 +4233,7 @@ summary_print_failure_report(CopyDataSpec *specs)
 	uint64_t constraintsDone = sqlite3_column_int64(query.ppStmt, 2);
 
 	(void) catalog_sql_finalize(&query);
+	(void) semaphore_unlock(&(sourceDB->sema));
 
 	fformat(stdout, "\n");
 	fformat(stdout, "Migration Failed\n");
@@ -4263,6 +4271,7 @@ summary_print_failure_report(CopyDataSpec *specs)
 	{
 		if (!summary_iter_timing_next(iter))
 		{
+			(void) summary_iter_timing_finish(iter);
 			(void) semaphore_unlock(&(sourceDB->sema));
 			free(iter);
 			return false;

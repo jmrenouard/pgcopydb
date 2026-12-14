@@ -1053,6 +1053,7 @@ follow_wait_subprocesses(StreamSpecs *specs)
 	int count = sizeof(processArray) / sizeof(processArray[0]);
 
 	bool success = true;
+	bool pruneTermSent = false;
 	int stillRunning = count;
 
 	/* now the main loop, that waits until all given processes have exited */
@@ -1217,9 +1218,11 @@ follow_wait_subprocesses(StreamSpecs *specs)
 		if ((specs->prefetch.pid <= 0 || specs->prefetch.exited) &&
 			(specs->catchup.pid <= 0 || specs->catchup.exited) &&
 			specs->prune.pid > 0 &&
-			!specs->prune.exited)
+			!specs->prune.exited &&
+			!pruneTermSent)
 		{
 			(void) kill(specs->prune.pid, SIGTERM);
+			pruneTermSent = true;
 		}
 
 		/* avoid busy looping */

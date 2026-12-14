@@ -431,9 +431,8 @@ parse_pretty_printed_bytes(const char *value, uint64_t *result)
 		return false;
 	}
 
-	char *digits = NULL;
-	char *unit = NULL;
-	char *ptr = (char *) value;
+	const char *digits = NULL;
+	const char *ptr = value;
 
 	/* skip front spaces if any */
 	while (*ptr != '\0' && isspace((unsigned char) *ptr))
@@ -450,9 +449,15 @@ parse_pretty_printed_bytes(const char *value, uint64_t *result)
 		++ptr;
 	}
 
+	if (ptr == digits || (size_t) (ptr - digits) >= BUFSIZE)
+	{
+		log_error("Failed to parse number \"%s\"", value);
+		return false;
+	}
+
 	/* not a digit anymore, copy digits into a zero-terminated string */
 	char val[BUFSIZE] = { 0 };
-	strlcpy(val, digits, ptr - digits + 1);
+	strlcpy(val, digits, (size_t) (ptr - digits) + 1);
 
 	uint64_t number = 0;
 
@@ -469,22 +474,38 @@ parse_pretty_printed_bytes(const char *value, uint64_t *result)
 		++ptr;
 	}
 
-	unit = ptr;
-
 	/* when we don't have a unit, take the number as it is */
-	if (*unit == '\0')
+	if (*ptr == '\0')
 	{
 		*result = number;
 		return true;
 	}
 
-	/* finally remove extra spaces at the end of the unit, if any */
+	const char *unitStart = ptr;
+
 	while (*ptr != '\0' && isalpha((unsigned char) *ptr))
 	{
 		++ptr;
 	}
 
-	*ptr = '\0';
+	size_t unitLen = (size_t) (ptr - unitStart);
+
+	/* skip extra spaces at the end of the unit, if any */
+	while (*ptr != '\0' && isspace((unsigned char) *ptr))
+	{
+		++ptr;
+	}
+
+	if (*ptr != '\0' || unitLen == 0 || unitLen >= 16)
+	{
+		log_error("Failed to parse bytes string \"%s\": unknown unit \"%s\"",
+				  value,
+				  unitStart);
+		return false;
+	}
+
+	char unit[16] = { 0 };
+	strlcpy(unit, unitStart, unitLen + 1);
 
 	/* otherwise find the unit in our table and compute the result */
 	const char *suffixes[7] = {
@@ -505,8 +526,15 @@ parse_pretty_printed_bytes(const char *value, uint64_t *result)
 		++sIndex;
 
 		/* first suffix/unit is "B" which is not a multiplier */
-		if (sIndex > 0)
+		if (sIndex > 0 && sIndex < 7)
 		{
+			if (res > UINT64_MAX / 1024)
+			{
+				log_error("Failed to parse bytes string \"%s\": "
+						  "value overflows uint64",
+						  value);
+				return false;
+			}
 			res = res * 1024;
 		}
 	}
@@ -516,6 +544,7 @@ parse_pretty_printed_bytes(const char *value, uint64_t *result)
 		log_error("Failed to parse bytes string \"%s\": unknown unit \"%s\"",
 				  value,
 				  unit);
+		return false;
 	}
 
 	*result = res;

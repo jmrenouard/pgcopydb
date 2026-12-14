@@ -317,7 +317,7 @@ decode_tuple(const char *buf, int bufLen, int *pos,
 		uint8_t status = pgout_u8(buf, pos, bufLen);
 		cols[i].status = (char) status;
 
-		/* get column name from relation cache */
+		/* get column name and type OID from relation cache */
 		if (rel != NULL)
 		{
 			PgoutputAttrCache *attr = NULL;
@@ -325,6 +325,7 @@ decode_tuple(const char *buf, int bufLen, int *pos,
 			if (attr != NULL)
 			{
 				strlcpy(cols[i].name, attr->attname, sizeof(cols[i].name));
+				cols[i].typeOID = attr->typeOID;
 			}
 		}
 
@@ -944,9 +945,37 @@ typedef struct PgoutputColContext
 	char (*sections)[2];     /* 'N', 'K', 'O' */
 	int *positions;
 	char (*names)[PG_NAMEDATALEN];
+	uint32_t *typeOIDs;
 	char (*statuses)[2];
 	char **values;
 } PgoutputColContext;
+
+
+/*
+ * pgoutputTypnameFromOID maps well-known PostgreSQL type OIDs from pgoutput
+ * RELATION messages to the SQL type names inspected by ld_transform.c.
+ */
+static const char *
+pgoutputTypnameFromOID(uint32_t typeOID)
+{
+	switch (typeOID)
+	{
+		case JSONOID:
+		{
+			return "json";
+		}
+
+		case JSONBOID:
+		{
+			return "jsonb";
+		}
+
+		default:
+		{
+			return NULL;
+		}
+	}
+}
 
 
 /*
@@ -1036,6 +1065,18 @@ fill_tuple(LogicalMessageTuple *tuple, PgoutputColContext *ctx, char section)
 			log_error(ALLOCATION_FAILED_ERROR);
 			return false;
 		}
+
+		const char *typname = pgoutputTypnameFromOID(ctx->typeOIDs[i]);
+		if (typname != NULL)
+		{
+			attr->typname = strdup(typname);
+			if (attr->typname == NULL)
+			{
+				log_error(ALLOCATION_FAILED_ERROR);
+				return false;
+			}
+		}
+
 		val->oid = TEXTOID;
 
 		if (ctx->statuses[i][0] == 'n')
@@ -1065,6 +1106,7 @@ pgoutputColContextAdd(PgoutputColContext *ctx,
 					  char section,
 					  int pos,
 					  const char *name,
+					  uint32_t typeOID,
 					  char status,
 					  const char *value)
 {
@@ -1075,11 +1117,12 @@ pgoutputColContextAdd(PgoutputColContext *ctx,
 		ctx->sections = realloc(ctx->sections, cap * 2);
 		ctx->positions = realloc(ctx->positions, cap * sizeof(int));
 		ctx->names = realloc(ctx->names, cap * PG_NAMEDATALEN);
+		ctx->typeOIDs = realloc(ctx->typeOIDs, cap * sizeof(uint32_t));
 		ctx->statuses = realloc(ctx->statuses, cap * 2);
 		ctx->values = realloc(ctx->values, cap * sizeof(char *));
 
 		if (!ctx->sections || !ctx->positions || !ctx->names ||
-			!ctx->statuses || !ctx->values)
+			!ctx->typeOIDs || !ctx->statuses || !ctx->values)
 		{
 			log_error(ALLOCATION_FAILED_ERROR);
 			return false;
@@ -1094,6 +1137,7 @@ pgoutputColContextAdd(PgoutputColContext *ctx,
 	ctx->sections[i][1] = '\0';
 	ctx->positions[i] = pos;
 	strlcpy(ctx->names[i], name, PG_NAMEDATALEN);
+	ctx->typeOIDs[i] = typeOID;
 	ctx->statuses[i][0] = status;
 	ctx->statuses[i][1] = '\0';
 	ctx->values[i] = value != NULL ? strdup(value) : NULL;
@@ -1116,6 +1160,7 @@ pgoutputColContextFree(PgoutputColContext *ctx)
 	free(ctx->sections);
 	free(ctx->positions);
 	free(ctx->names);
+	free(ctx->typeOIDs);
 	free(ctx->statuses);
 	free(ctx->values);
 }
@@ -1156,6 +1201,11 @@ pgoutputEncodeColumns(PgoutputMessage *pgmsg)
 			appendPQExpBuffer(buf, "%c%c%d:%s",
 							  section, col->status, (int) strlen(col->name),
 							  col->name);
+
+			if (col->typeOID != 0)
+			{
+				appendPQExpBuffer(buf, "@%u:", col->typeOID);
+			}
 
 			if (col->status == 't')
 			{
@@ -1207,6 +1257,39 @@ pgoutputReadLength(const char **cursor, int *length)
 }
 
 
+static bool
+pgoutputReadUint32(const char **cursor, uint32_t *value)
+{
+	const char *p = *cursor;
+	uint64_t n = 0;
+
+	if (*p < '0' || *p > '9')
+	{
+		return false;
+	}
+
+	while (*p >= '0' && *p <= '9')
+	{
+		n = n * 10 + (uint64_t) (*p - '0');
+		if (n > UINT32_MAX)
+		{
+			return false;
+		}
+		p++;
+	}
+
+	if (*p != ':')
+	{
+		return false;
+	}
+
+	*cursor = p + 1;
+	*value = (uint32_t) n;
+
+	return true;
+}
+
+
 /*
  * pgoutputColumnsFromMessage reads back what pgoutputEncodeColumns wrote.
  */
@@ -1223,6 +1306,7 @@ pgoutputColumnsFromMessage(const char *encoded, PgoutputColContext *ctx)
 		char status = cursor[1];
 		int nameLength = 0;
 		int valueLength = 0;
+		uint32_t typeOID = 0;
 
 		if (section == '\0' || status == '\0')
 		{
@@ -1240,6 +1324,15 @@ pgoutputColumnsFromMessage(const char *encoded, PgoutputColContext *ctx)
 		char name[PG_NAMEDATALEN] = { 0 };
 		strlcpy(name, cursor, nameLength + 1);
 		cursor += nameLength;
+
+		if (*cursor == '@')
+		{
+			cursor++;
+			if (!pgoutputReadUint32(&cursor, &typeOID))
+			{
+				return false;
+			}
+		}
 
 		char *value = NULL;
 
@@ -1265,7 +1358,8 @@ pgoutputColumnsFromMessage(const char *encoded, PgoutputColContext *ctx)
 		pos = section == lastSection ? pos + 1 : 0;
 		lastSection = section;
 
-		bool added = pgoutputColContextAdd(ctx, section, pos, name, status, value);
+		bool added = pgoutputColContextAdd(ctx, section, pos, name, typeOID,
+										   status, value);
 
 		free(value);
 
@@ -1326,6 +1420,7 @@ pgoutputColumnsFromTable(DatabaseCatalog *outputDB,
 								   sec ? sec[0] : 'N',
 								   sqlite3_column_int(query.ppStmt, 1),
 								   nm ? nm : "",
+								   0,
 								   st ? st[0] : 't',
 								   val))
 		{

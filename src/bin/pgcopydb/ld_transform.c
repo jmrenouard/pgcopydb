@@ -2119,11 +2119,17 @@ canCoalesceLogicalTransactionStatement(LogicalTransaction *txn,
 			}
 		}
 
-		/* Same identity column names in the same order */
+		/* Same identity column names in the same order, and no json equality */
 		for (int i = 0; i < colCount; i++)
 		{
 			if (!streq(lastTuple->attributes.array[i].attname,
 					   newTuple->attributes.array[i].attname))
+			{
+				return false;
+			}
+
+			if (newTuple->attributes.array[i].typname != NULL &&
+				streq(newTuple->attributes.array[i].typname, "json"))
 			{
 				return false;
 			}
