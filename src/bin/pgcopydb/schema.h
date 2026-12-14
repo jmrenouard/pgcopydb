@@ -229,11 +229,58 @@ typedef struct SourceSequence
 	char qname[PG_NAMEDATALEN_FQ];
 	char nspname[PG_NAMEDATALEN];
 	char relname[PG_NAMEDATALEN];
+	char restoreListName[RESTORE_LIST_NAMEDATALEN];
 	int64_t lastValue;
 	bool isCalled;
-
-	char restoreListName[RESTORE_LIST_NAMEDATALEN];
 } SourceSequence;
+
+typedef struct SourceSequenceArray
+{
+	int count;
+	SourceSequence *array;      /* malloc'ed area */
+} SourceSequenceArray;
+
+
+/*
+ * SourceView caches the information we need about all the views found
+ * in the source database.
+ */
+typedef struct SourceView
+{
+	uint32_t oid;
+	char qname[PG_NAMEDATALEN_FQ];
+	char nspname[PG_NAMEDATALEN];
+	char relname[PG_NAMEDATALEN];
+	char restoreListName[RESTORE_LIST_NAMEDATALEN];
+} SourceView;
+
+typedef struct SourceViewArray
+{
+	int count;
+	SourceView *array;          /* malloc'ed area */
+} SourceViewArray;
+
+
+/*
+ * SourceTrigger caches the information we need about all the triggers found
+ * in the source database.
+ */
+typedef struct SourceTrigger
+{
+	uint32_t oid;
+	char tgname[PG_NAMEDATALEN];
+	char nspname[PG_NAMEDATALEN];
+	char relname[PG_NAMEDATALEN];
+	uint32_t tableoid;
+	char qname[PG_NAMEDATALEN_FQ];
+	char restoreListName[RESTORE_LIST_NAMEDATALEN];
+} SourceTrigger;
+
+typedef struct SourceTriggerArray
+{
+	int count;
+	SourceTrigger *array;       /* malloc'ed area */
+} SourceTriggerArray;
 
 
 /*
@@ -275,6 +322,37 @@ typedef struct SourceIndexArray
 	int capacity;
 	SourceIndex *array;         /* malloc'ed area */
 } SourceIndexArray;
+
+
+/*
+ * SourceFKConstraint caches foreign key constraint information from the source
+ * database. FK constraints are handled separately from index-backed constraints
+ * (PK/UNIQUE) because they don't have an associated index in pg_depend.
+ *
+ * pgcopydb creates FK constraints directly rather than delegating to
+ * pg_restore, which allows automatic retry with NOT VALID when pre-existing
+ * data violations are detected (SQLSTATE 23503).
+ */
+typedef struct SourceFKConstraint
+{
+	uint32_t oid;
+	char conname[PG_NAMEDATALEN];
+	char nspname[PG_NAMEDATALEN];
+	char relname[PG_NAMEDATALEN];
+	char tableQname[PG_NAMEDATALEN_FQ];
+	char *constraintDef;        /* malloc'ed area */
+	bool condeferrable;
+	bool condeferred;
+	bool convalidated;          /* false when NOT VALID on source */
+} SourceFKConstraint;
+
+
+typedef struct SourceFKConstraintArray
+{
+	int count;
+	int capacity;
+	SourceFKConstraint *array;  /* malloc'ed area */
+} SourceFKConstraintArray;
 
 
 /*
@@ -350,6 +428,9 @@ typedef struct CatalogSetup
 	uint64_t splitTablesLargerThanBytes;
 	int splitMaxParts;
 	char *filters;              /* malloc'ed area */
+	bool deferIndexes;          /* --defer-indexes, validated on resume */
+	bool deferAnalyze;          /* --defer-analyze, validated on resume */
+	bool deferValidateFKs;      /* --defer-validate-fks, validated on resume */
 } CatalogSetup;
 
 typedef enum
@@ -461,6 +542,14 @@ bool schema_list_sequences(PGSQL *pgsql,
 						   DatabaseCatalog *catalog,
 						   DatabaseCatalog *keepDB);
 
+bool schema_list_views(PGSQL *pgsql,
+					   SourceFilters *filters,
+					   DatabaseCatalog *catalog);
+
+bool schema_list_triggers(PGSQL *pgsql,
+						  SourceFilters *filters,
+						  DatabaseCatalog *catalog);
+
 bool schema_get_sequence_value(PGSQL *pgsql, SourceSequence *seq);
 bool schema_list_relpages(PGSQL *pgsql, SourceTable *table, DatabaseCatalog *catalog);
 bool schema_set_sequence_value(PGSQL *pgsql, SourceSequence *seq);
@@ -472,6 +561,11 @@ bool schema_list_all_indexes(PGSQL *pgsql,
 bool schema_list_pg_depend(PGSQL *pgsql,
 						   SourceFilters *filters,
 						   DatabaseCatalog *catalog);
+
+bool schema_list_fk_constraints(PGSQL *pgsql,
+								SourceFilters *filters,
+								DatabaseCatalog *catalog,
+								bool deferValidateFKs);
 
 bool schema_send_table_checksum(PGSQL *pgsql, SourceTable *table);
 bool schema_fetch_table_checksum(PGSQL *pgsql, TableChecksum *sum, bool *done);

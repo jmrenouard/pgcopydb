@@ -451,6 +451,29 @@ pg_dump_db(PostgresPaths *pgPaths,
 		args[argsIndex++] = restoreListName;
 	}
 
+	/* apply [exclude-table] filtering */
+	char excludeTableNames[PG_CMD_MAX_ARG][PG_NAMEDATALEN_FQ];
+
+	for (int i = 0; i < filters->excludeTableList.count; i++)
+	{
+		char *nspname = filters->excludeTableList.array[i].nspname;
+		char *relname = filters->excludeTableList.array[i].relname;
+
+		if (PG_CMD_MAX_ARG < (argsIndex + 6))
+		{
+			log_error("Failed to call pg_dump, too many exclude-table "
+					  "entries: argsIndex %d > %d",
+					  argsIndex + 2, PG_CMD_MAX_ARG);
+			return false;
+		}
+
+		sformat(excludeTableNames[i], PG_NAMEDATALEN_FQ, "%s.%s",
+				nspname, relname);
+
+		args[argsIndex++] = "--exclude-table";
+		args[argsIndex++] = excludeTableNames[i];
+	}
+
 	args[argsIndex++] = "--file";
 	args[argsIndex++] = (char *) filename;
 	args[argsIndex++] = (char *) connStrings->safeSourcePGURI.pguri;
@@ -564,6 +587,92 @@ pg_vacuumdb_analyze_only(PostgresPaths *pgPaths, ConnStrings *connStrings, int j
 	/* make sure to reset the environment PGPASSWORD if we edited it */
 	if (pgpassword_found_in_env &&
 		connStrings->safeSourcePGURI.password != NULL)
+	{
+		setenv("PGPASSWORD", PGPASSWORD, 1);
+	}
+
+	if (program.returnCode != 0)
+	{
+		log_error("Failed to run vacuumdb: exit code %d", program.returnCode);
+
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * pg_vacuumdb_analyze_only_target runs vacuumdb --analyze-only on the target
+ * database. Used by --defer-analyze to collect planner statistics after
+ * post-data restore completes.
+ */
+bool
+pg_vacuumdb_analyze_only_target(PostgresPaths *pgPaths,
+								ConnStrings *connStrings,
+								int jobs)
+{
+	char *args[16];
+	int argsIndex = 0;
+
+	char command[BUFSIZE] = { 0 };
+
+	char *PGPASSWORD = NULL;
+	bool pgpassword_found_in_env = env_exists("PGPASSWORD");
+
+	if (!env_exists("PGCONNECT_TIMEOUT"))
+	{
+		setenv("PGCONNECT_TIMEOUT", POSTGRES_CONNECT_TIMEOUT, 1);
+	}
+
+	/* override PGPASSWORD environment variable if the pguri contains one */
+	if (connStrings->safeTargetPGURI.password != NULL)
+	{
+		if (pgpassword_found_in_env && !get_env_dup("PGPASSWORD", &PGPASSWORD))
+		{
+			/* errors have already been logged */
+			return false;
+		}
+		setenv("PGPASSWORD", connStrings->safeTargetPGURI.password, 1);
+	}
+
+	IntString jobsStr = intToString(jobs);
+
+	args[argsIndex++] = (char *) pgPaths->vacuumdb;
+	args[argsIndex++] = "--analyze-only";
+	args[argsIndex++] = "--jobs";
+	args[argsIndex++] = jobsStr.strValue;
+	args[argsIndex++] = "--dbname";
+	args[argsIndex++] = (char *) connStrings->safeTargetPGURI.pguri;
+
+	args[argsIndex] = NULL;
+
+	/*
+	 * We do not want to call setsid() when running vacuumdb.
+	 */
+	Program program = { 0 };
+
+	(void) initialize_program(&program, args, false);
+	program.processBuffer = &processBufferCallback;
+
+	/* log the exact command line we're using */
+	int commandSize = snprintf_program_command_line(&program, command, BUFSIZE);
+
+	if (commandSize >= BUFSIZE)
+	{
+		/* we only display the first BUFSIZE bytes of the real command */
+		log_info("%s...", command);
+	}
+	else
+	{
+		log_info("%s", command);
+	}
+
+	(void) execute_subprogram(&program);
+
+	/* make sure to reset the environment PGPASSWORD if we edited it */
+	if (pgpassword_found_in_env &&
+		connStrings->safeTargetPGURI.password != NULL)
 	{
 		setenv("PGPASSWORD", PGPASSWORD, 1);
 	}
@@ -1038,6 +1147,9 @@ pg_restore_db(PostgresPaths *pgPaths,
 		log_info("%s", command);
 	}
 
+	/* clear any stale ignored-error count before running pg_restore */
+	(void) get_and_reset_ignored_restore_errors();
+
 	(void) execute_subprogram(&program);
 
 	/* make sure to reset the environment PGPASSWORD if we edited it */
@@ -1049,10 +1161,34 @@ pg_restore_db(PostgresPaths *pgPaths,
 
 	if (program.returnCode != 0)
 	{
-		log_error("Failed to run pg_restore: exit code %d", program.returnCode);
+		/*
+		 * pg_restore can exit with code 1 even when it successfully restored
+		 * the schema but encountered ignorable errors (like extension version
+		 * mismatches). Check if the errors were actually ignored.
+		 */
+		int ignoredErrors = get_and_reset_ignored_restore_errors();
+
+		if (ignoredErrors > 0 && ignoredErrors <= options.restoreTolerance)
+		{
+			log_warn(
+				"pg_restore exited with code %d but reported %d ignored errors "
+				"(within tolerance of %d)",
+				program.returnCode, ignoredErrors, options.restoreTolerance);
+			log_warn(
+				"Continuing despite pg_restore errors - please verify schema integrity");
+			return true;
+		}
+
+		log_error(
+			"Failed to run pg_restore: exit code %d (ignored errors: %d, tolerance: %d)",
+			program.returnCode,
+			ignoredErrors,
+			options.restoreTolerance);
 
 		return false;
 	}
+
+	(void) get_and_reset_ignored_restore_errors();
 
 	return true;
 }

@@ -50,6 +50,12 @@ copydb_start_blob_process(CopyDataSpec *specs)
 		return true;
 	}
 
+	if (specs->runState.blobsCopyIsDone)
+	{
+		log_info("Skipping large objects, already done on a previous run");
+		return true;
+	}
+
 	DatabaseCatalog *sourceDB = &(specs->catalogs.source);
 
 	if (!catalog_open(sourceDB))
@@ -176,6 +182,11 @@ copydb_has_large_objects(CopyDataSpec *specs, bool *hasLargeObjects)
 	}
 
 	*hasLargeObjects = context.boolVal;
+
+	if (!copydb_close_snapshot(specs))
+	{
+		log_warn("Failed to close snapshot after large object check");
+	}
 
 	return true;
 }

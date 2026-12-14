@@ -205,6 +205,9 @@ bool summary_lookup_timing(DatabaseCatalog *catalog,
 						   TopLevelTiming *timing,
 						   TimingSection section);
 
+struct CopyDataSpec;  /* forward declaration to avoid circular include */
+bool summary_print_failure_report(struct CopyDataSpec *specs);
+
 bool summary_pretty_print_timing(DatabaseCatalog *catalog,
 								 TopLevelTiming *timing);
 

@@ -200,6 +200,8 @@ parse_filters(const char *filename, SourceFilters *filters)
 		{ "exclude-extension", SOURCE_FILTER_EXCLUDE_EXTENSION, NULL, NULL, NULL, NULL },
 		{ "include-only-extension", SOURCE_FILTER_INCLUDE_ONLY_EXTENSION, NULL, NULL,
 		  NULL, NULL },
+		{ "exclude-event-trigger", SOURCE_FILTER_EXCLUDE_EVENT_TRIGGER, NULL, NULL,
+		  NULL, NULL },
 		{ "", SOURCE_FILTER_UNKNOWN, NULL, NULL, NULL, NULL },
 	};
 
@@ -478,6 +480,35 @@ parse_filters(const char *filename, SourceFilters *filters)
 				break;
 			}
 
+			case SOURCE_FILTER_EXCLUDE_EVENT_TRIGGER:
+			{
+				filters->excludeEventTriggerList.count = optionCount;
+				filters->excludeEventTriggerList.array =
+					(SourceFilterEventTrigger *) calloc(optionCount,
+														sizeof(SourceFilterEventTrigger));
+
+				if (filters->excludeEventTriggerList.array == NULL)
+				{
+					log_error(ALLOCATION_FAILED_ERROR);
+					(void) ini_destroy(ini);
+					return false;
+				}
+
+				for (int o = 0; o < optionCount; o++)
+				{
+					SourceFilterEventTrigger *trigger =
+						&(filters->excludeEventTriggerList.array[o]);
+
+					const char *optionName =
+						ini_property_name(ini, sectionIndex, o);
+
+					strlcpy(trigger->evtname, optionName, sizeof(trigger->evtname));
+
+					log_debug("excluding event trigger \"%s\"", trigger->evtname);
+				}
+				break;
+			}
+
 			default:
 			{
 				log_error("BUG: unknown section number %d", i);
@@ -582,7 +613,10 @@ parse_filters(const char *filename, SourceFilters *filters)
 			 filters->excludeTableList.count > 0 ||
 			 filters->excludeTablePatternList.count > 0 ||
 			 filters->excludeTableDataList.count > 0 ||
-			 filters->excludeTableDataPatternList.count > 0)
+			 filters->excludeTableDataPatternList.count > 0 ||
+			 filters->excludeExtensionList.count > 0 ||
+			 filters->includeOnlyExtensionList.count > 0 ||
+			 filters->excludeEventTriggerList.count > 0)
 	{
 		filters->type = SOURCE_FILTER_TYPE_EXCL;
 	}
@@ -914,7 +948,650 @@ filters_as_json(SourceFilters *filters, JSON_Value *jsFilter)
 		}
 	}
 
+	/* exclude-event-trigger */
+	if (filters->excludeEventTriggerList.count > 0)
+	{
+		JSON_Value *jsEvt = json_value_init_array();
+		JSON_Array *jsEvtArray = json_value_get_array(jsEvt);
+
+		for (int j = 0; j < filters->excludeEventTriggerList.count; j++)
+		{
+			json_array_append_string(jsEvtArray,
+									 filters->excludeEventTriggerList.array[j].evtname);
+		}
+
+		json_object_set_value(jsFilterObj, "exclude-event-trigger", jsEvt);
+	}
+
 	return true;
+}
+
+
+/*
+ * regex_matches_value checks if value matches a POSIX ERE pattern.
+ */
+static bool
+regex_matches_value(const char *pattern, const char *value)
+{
+	regex_t compiled;
+
+	if (regcomp(&compiled, pattern, REG_EXTENDED | REG_NOSUB) != 0)
+	{
+		return false;
+	}
+
+	int rc = regexec(&compiled, value, 0, NULL, 0);
+
+	regfree(&compiled);
+	return rc == 0;
+}
+
+
+/*
+ * filters_from_json parses a JSON representation of filters and populates a
+ * SourceFilters structure. This is the inverse of filters_as_json().
+ */
+bool
+filters_from_json(const char *jsonString, SourceFilters *filters)
+{
+	if (jsonString == NULL || filters == NULL)
+	{
+		log_error("BUG: filters_from_json called with NULL argument");
+		return false;
+	}
+
+	bzero(filters, sizeof(SourceFilters));
+
+	JSON_Value *jsFilter = json_parse_string(jsonString);
+
+	if (jsFilter == NULL)
+	{
+		log_error("Failed to parse filters JSON: %s", jsonString);
+		return false;
+	}
+
+	JSON_Object *jsFilterObj = json_value_get_object(jsFilter);
+
+	if (jsFilterObj == NULL)
+	{
+		log_error("Filters JSON is not an object: %s", jsonString);
+		json_value_free(jsFilter);
+		return false;
+	}
+
+	const char *typeStr = json_object_get_string(jsFilterObj, "type");
+
+	if (typeStr != NULL)
+	{
+		if (streq(typeStr, "SOURCE_FILTER_TYPE_NONE"))
+		{
+			filters->type = SOURCE_FILTER_TYPE_NONE;
+		}
+		else if (streq(typeStr, "SOURCE_FILTER_TYPE_INCL"))
+		{
+			filters->type = SOURCE_FILTER_TYPE_INCL;
+		}
+		else if (streq(typeStr, "SOURCE_FILTER_TYPE_EXCL"))
+		{
+			filters->type = SOURCE_FILTER_TYPE_EXCL;
+		}
+		else if (streq(typeStr, "SOURCE_FILTER_TYPE_LIST_NOT_INCL"))
+		{
+			filters->type = SOURCE_FILTER_TYPE_LIST_NOT_INCL;
+		}
+		else if (streq(typeStr, "SOURCE_FILTER_LIST_EXCL") ||
+				 streq(typeStr, "SOURCE_FILTER_TYPE_LIST_EXCL"))
+		{
+			filters->type = SOURCE_FILTER_TYPE_LIST_EXCL;
+		}
+		else if (streq(typeStr, "SOURCE_FILTER_TYPE_EXCL_INDEX"))
+		{
+			filters->type = SOURCE_FILTER_TYPE_EXCL_INDEX;
+		}
+		else if (streq(typeStr, "SOURCE_FILTER_TYPE_LIST_EXCL_INDEX"))
+		{
+			filters->type = SOURCE_FILTER_TYPE_LIST_EXCL_INDEX;
+		}
+		else
+		{
+			log_warn("Unknown filter type in JSON: %s", typeStr);
+		}
+	}
+
+	/* Parse schema exact and pattern arrays */
+	struct schemasection
+	{
+		const char *name;
+		const char *patname;
+		SourceFilterSchemaList *list;
+		SourceFilterSchemaPatternList *patList;
+	}
+	schemasections[] = {
+		{
+			"include-only-schema",
+			"include-only-schema-pattern",
+			&(filters->includeOnlySchemaList),
+			&(filters->includeOnlySchemaPatternList)
+		},
+		{
+			"exclude-schema",
+			"exclude-schema-pattern",
+			&(filters->excludeSchemaList),
+			&(filters->excludeSchemaPatternList)
+		},
+		{ NULL, NULL, NULL, NULL }
+	};
+
+	for (int s = 0; schemasections[s].name != NULL; s++)
+	{
+		JSON_Array *arr =
+			json_object_get_array(jsFilterObj, schemasections[s].name);
+
+		if (arr != NULL)
+		{
+			size_t count = json_array_get_count(arr);
+
+			schemasections[s].list->count = (int) count;
+
+			if (count > 0)
+			{
+				schemasections[s].list->array =
+					(SourceFilterSchema *) calloc(count,
+												  sizeof(SourceFilterSchema));
+
+				if (schemasections[s].list->array == NULL)
+				{
+					log_error(ALLOCATION_FAILED_ERROR);
+					json_value_free(jsFilter);
+					return false;
+				}
+
+				for (size_t i = 0; i < count; i++)
+				{
+					const char *nspname = json_array_get_string(arr, i);
+
+					if (nspname != NULL)
+					{
+						strlcpy(schemasections[s].list->array[i].nspname,
+								nspname, PG_NAMEDATALEN);
+					}
+				}
+			}
+		}
+
+		JSON_Array *patArr =
+			json_object_get_array(jsFilterObj, schemasections[s].patname);
+
+		if (patArr != NULL)
+		{
+			size_t count = json_array_get_count(patArr);
+
+			schemasections[s].patList->count = (int) count;
+
+			if (count > 0)
+			{
+				schemasections[s].patList->array =
+					(SourceFilterSchemaPattern *) calloc(
+						count, sizeof(SourceFilterSchemaPattern));
+
+				if (schemasections[s].patList->array == NULL)
+				{
+					log_error(ALLOCATION_FAILED_ERROR);
+					json_value_free(jsFilter);
+					return false;
+				}
+
+				for (size_t i = 0; i < count; i++)
+				{
+					const char *re = json_array_get_string(patArr, i);
+
+					if (re != NULL)
+					{
+						strlcpy(schemasections[s].patList->array[i].nspname_re,
+								re,
+								sizeof(schemasections[s].patList->array[i].nspname_re));
+					}
+				}
+			}
+		}
+	}
+
+	/* Parse extension arrays */
+	struct extsection
+	{
+		const char *name;
+		SourceFilterExtensionList *list;
+	}
+	extsections[] = {
+		{ "include-only-extension", &(filters->includeOnlyExtensionList) },
+		{ "exclude-extension", &(filters->excludeExtensionList) },
+		{ NULL, NULL }
+	};
+
+	for (int s = 0; extsections[s].name != NULL; s++)
+	{
+		JSON_Array *arr =
+			json_object_get_array(jsFilterObj, extsections[s].name);
+
+		if (arr != NULL)
+		{
+			size_t count = json_array_get_count(arr);
+
+			extsections[s].list->count = (int) count;
+
+			if (count > 0)
+			{
+				extsections[s].list->array =
+					(SourceFilterExtension *) calloc(count,
+													 sizeof(SourceFilterExtension));
+
+				if (extsections[s].list->array == NULL)
+				{
+					log_error(ALLOCATION_FAILED_ERROR);
+					json_value_free(jsFilter);
+					return false;
+				}
+
+				for (size_t i = 0; i < count; i++)
+				{
+					const char *extname = json_array_get_string(arr, i);
+
+					if (extname != NULL)
+					{
+						strlcpy(extsections[s].list->array[i].extname,
+								extname, PG_NAMEDATALEN);
+					}
+				}
+			}
+		}
+	}
+
+	/* Parse exclude-event-trigger array */
+	JSON_Array *evtArr =
+		json_object_get_array(jsFilterObj, "exclude-event-trigger");
+
+	if (evtArr != NULL)
+	{
+		size_t count = json_array_get_count(evtArr);
+
+		filters->excludeEventTriggerList.count = (int) count;
+
+		if (count > 0)
+		{
+			filters->excludeEventTriggerList.array =
+				(SourceFilterEventTrigger *) calloc(
+					count, sizeof(SourceFilterEventTrigger));
+
+			if (filters->excludeEventTriggerList.array == NULL)
+			{
+				log_error(ALLOCATION_FAILED_ERROR);
+				json_value_free(jsFilter);
+				return false;
+			}
+
+			for (size_t i = 0; i < count; i++)
+			{
+				const char *evtname = json_array_get_string(evtArr, i);
+
+				if (evtname != NULL)
+				{
+					strlcpy(filters->excludeEventTriggerList.array[i].evtname,
+							evtname, PG_NAMEDATALEN);
+				}
+			}
+		}
+	}
+
+	/* Parse table lists and pattern lists */
+	struct section
+	{
+		const char *name;
+		const char *patname;
+		SourceFilterTableList *list;
+		SourceFilterTablePatternList *patList;
+	}
+	sections[] = {
+		{
+			"exclude-table",
+			"exclude-table-pattern",
+			&(filters->excludeTableList),
+			&(filters->excludeTablePatternList)
+		},
+		{
+			"exclude-table-data",
+			"exclude-table-data-pattern",
+			&(filters->excludeTableDataList),
+			&(filters->excludeTableDataPatternList)
+		},
+		{
+			"exclude-index",
+			"exclude-index-pattern",
+			&(filters->excludeIndexList),
+			&(filters->excludeIndexPatternList)
+		},
+		{
+			"include-only-table",
+			"include-only-table-pattern",
+			&(filters->includeOnlyTableList),
+			&(filters->includeOnlyTablePatternList)
+		},
+		{ NULL, NULL, NULL, NULL }
+	};
+
+	for (int s = 0; sections[s].name != NULL; s++)
+	{
+		JSON_Array *tableArray =
+			json_object_get_array(jsFilterObj, sections[s].name);
+
+		if (tableArray != NULL)
+		{
+			size_t count = json_array_get_count(tableArray);
+
+			sections[s].list->count = (int) count;
+
+			if (count > 0)
+			{
+				sections[s].list->array =
+					(SourceFilterTable *) calloc(count,
+												 sizeof(SourceFilterTable));
+
+				if (sections[s].list->array == NULL)
+				{
+					log_error(ALLOCATION_FAILED_ERROR);
+					json_value_free(jsFilter);
+					return false;
+				}
+
+				for (size_t i = 0; i < count; i++)
+				{
+					JSON_Object *tableObj =
+						json_array_get_object(tableArray, i);
+
+					if (tableObj != NULL)
+					{
+						const char *schema =
+							json_object_get_string(tableObj, "schema");
+						const char *name =
+							json_object_get_string(tableObj, "name");
+
+						if (schema != NULL)
+						{
+							strlcpy(sections[s].list->array[i].nspname,
+									schema, PG_NAMEDATALEN);
+						}
+
+						if (name != NULL)
+						{
+							strlcpy(sections[s].list->array[i].relname,
+									name, PG_NAMEDATALEN);
+						}
+					}
+				}
+			}
+		}
+
+		JSON_Array *patArray =
+			json_object_get_array(jsFilterObj, sections[s].patname);
+
+		if (patArray != NULL)
+		{
+			size_t count = json_array_get_count(patArray);
+
+			sections[s].patList->count = (int) count;
+
+			if (count > 0)
+			{
+				sections[s].patList->array =
+					(SourceFilterTablePattern *) calloc(
+						count, sizeof(SourceFilterTablePattern));
+
+				if (sections[s].patList->array == NULL)
+				{
+					log_error(ALLOCATION_FAILED_ERROR);
+					json_value_free(jsFilter);
+					return false;
+				}
+
+				for (size_t i = 0; i < count; i++)
+				{
+					JSON_Object *patObj =
+						json_array_get_object(patArray, i);
+
+					if (patObj != NULL)
+					{
+						SourceFilterTablePattern *pat =
+							&(sections[s].patList->array[i]);
+						const char *sExact =
+							json_object_get_string(patObj, "schema");
+						const char *sRe =
+							json_object_get_string(patObj, "schema-re");
+						const char *rExact =
+							json_object_get_string(patObj, "name");
+						const char *rRe =
+							json_object_get_string(patObj, "name-re");
+
+						if (sExact != NULL)
+						{
+							strlcpy(pat->nspname, sExact,
+									sizeof(pat->nspname));
+						}
+
+						if (sRe != NULL)
+						{
+							strlcpy(pat->nspname_re, sRe,
+									sizeof(pat->nspname_re));
+						}
+
+						if (rExact != NULL)
+						{
+							strlcpy(pat->relname, rExact,
+									sizeof(pat->relname));
+						}
+
+						if (rRe != NULL)
+						{
+							strlcpy(pat->relname_re, rRe,
+									sizeof(pat->relname_re));
+						}
+					}
+				}
+			}
+		}
+	}
+
+	json_value_free(jsFilter);
+	return true;
+}
+
+
+static bool
+table_matches_pattern_list(const char *nspname,
+						   const char *relname,
+						   SourceFilterTablePatternList *patList)
+{
+	for (int i = 0; i < patList->count; i++)
+	{
+		SourceFilterTablePattern *pat = &(patList->array[i]);
+		bool nspOk = (pat->nspname_re[0] != '\0')
+					 ? regex_matches_value(pat->nspname_re, nspname)
+					 : streq(pat->nspname, nspname);
+
+		if (!nspOk)
+		{
+			continue;
+		}
+
+		bool relOk = (pat->relname_re[0] != '\0')
+					 ? regex_matches_value(pat->relname_re, relname)
+					 : streq(pat->relname, relname);
+
+		if (relOk)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
+/*
+ * shouldFilterOutTable checks if a given table should be filtered out based
+ * on the configured filters. It scans the in-memory filter lists only (no
+ * catalog or database access) and returns false when filters is NULL, so it
+ * fails open. Shared by CDC transform-time and apply-time filtering.
+ */
+bool
+shouldFilterOutTable(const char *nspname,
+					 const char *relname,
+					 SourceFilters *filters)
+{
+	if (filters == NULL)
+	{
+		return false;
+	}
+
+	for (int i = 0; i < filters->excludeSchemaList.count; i++)
+	{
+		if (streq(filters->excludeSchemaList.array[i].nspname, nspname))
+		{
+			log_trace("Filtering out table \"%s\".\"%s\" "
+					  "(schema in exclude-schema list)",
+					  nspname, relname);
+			return true;
+		}
+	}
+
+	for (int i = 0; i < filters->excludeSchemaPatternList.count; i++)
+	{
+		if (regex_matches_value(
+				filters->excludeSchemaPatternList.array[i].nspname_re,
+				nspname))
+		{
+			log_trace("Filtering out table \"%s\".\"%s\" "
+					  "(schema matches exclude-schema-pattern)",
+					  nspname, relname);
+			return true;
+		}
+	}
+
+	if (filters->includeOnlySchemaList.count > 0 ||
+		filters->includeOnlySchemaPatternList.count > 0)
+	{
+		bool found = false;
+
+		for (int i = 0; i < filters->includeOnlySchemaList.count; i++)
+		{
+			if (streq(filters->includeOnlySchemaList.array[i].nspname, nspname))
+			{
+				found = true;
+				break;
+			}
+		}
+
+		if (!found)
+		{
+			for (int i = 0;
+				 i < filters->includeOnlySchemaPatternList.count;
+				 i++)
+			{
+				if (regex_matches_value(
+						filters->includeOnlySchemaPatternList.array[i].nspname_re,
+						nspname))
+				{
+					found = true;
+					break;
+				}
+			}
+		}
+
+		if (!found)
+		{
+			log_trace("Filtering out table \"%s\".\"%s\" "
+					  "(schema not in include-only-schema list)",
+					  nspname, relname);
+			return true;
+		}
+	}
+
+	if (filters->includeOnlyTableList.count > 0 ||
+		filters->includeOnlyTablePatternList.count > 0)
+	{
+		bool found = false;
+
+		for (int i = 0; i < filters->includeOnlyTableList.count; i++)
+		{
+			SourceFilterTable *table = &(filters->includeOnlyTableList.array[i]);
+
+			if (streq(table->nspname, nspname) &&
+				streq(table->relname, relname))
+			{
+				found = true;
+				break;
+			}
+		}
+
+		if (!found &&
+			table_matches_pattern_list(nspname, relname,
+									   &(filters->includeOnlyTablePatternList)))
+		{
+			found = true;
+		}
+
+		if (!found)
+		{
+			log_trace("Filtering out table \"%s\".\"%s\" "
+					  "(not in include-only list)",
+					  nspname, relname);
+			return true;
+		}
+	}
+
+	for (int i = 0; i < filters->excludeTableList.count; i++)
+	{
+		SourceFilterTable *table = &(filters->excludeTableList.array[i]);
+
+		if (streq(table->nspname, nspname) && streq(table->relname, relname))
+		{
+			log_trace("Filtering out table \"%s\".\"%s\" "
+					  "(in exclude-table list)",
+					  nspname, relname);
+			return true;
+		}
+	}
+
+	if (table_matches_pattern_list(nspname, relname,
+								   &(filters->excludeTablePatternList)))
+	{
+		log_trace("Filtering out table \"%s\".\"%s\" "
+				  "(matches exclude-table-pattern)",
+				  nspname, relname);
+		return true;
+	}
+
+	for (int i = 0; i < filters->excludeTableDataList.count; i++)
+	{
+		SourceFilterTable *table = &(filters->excludeTableDataList.array[i]);
+
+		if (streq(table->nspname, nspname) && streq(table->relname, relname))
+		{
+			log_trace("Filtering out table \"%s\".\"%s\" "
+					  "(in exclude-table-data list)",
+					  nspname, relname);
+			return true;
+		}
+	}
+
+	if (table_matches_pattern_list(nspname, relname,
+								   &(filters->excludeTableDataPatternList)))
+	{
+		log_trace("Filtering out table \"%s\".\"%s\" "
+				  "(matches exclude-table-data-pattern)",
+				  nspname, relname);
+		return true;
+	}
+
+	return false;
 }
 
 

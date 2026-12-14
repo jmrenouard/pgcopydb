@@ -96,30 +96,40 @@ pgsql_identify_system(PGSQL *pgsql, IdentifySystem *system, char *cdcPathDir)
 
 		if (!is_response_ok(result))
 		{
-			log_error("Failed to request TIMELINE_HISTORY: %s",
-					  PQerrorMessage(connection));
+			log_warn("Failed to request TIMELINE_HISTORY %d: %s",
+					 system->timeline,
+					 PQerrorMessage(connection));
 			PQclear(result);
 			clear_results(pgsql);
 
-			PQfinish(connection);
-
-			return false;
+			if (PQstatus(connection) == CONNECTION_BAD)
+			{
+				PQfinish(connection);
+				return false;
+			}
 		}
-
-		(void) parseTimelineHistoryResult((void *) &hContext, result, cdcPathDir);
-
-		PQclear(result);
-		clear_results(pgsql);
-
-		if (!hContext.parsedOk)
+		else
 		{
-			log_error("Failed to get result from TIMELINE_HISTORY");
-			PQfinish(connection);
-			return false;
-		}
+			(void) parseTimelineHistoryResult((void *) &hContext,
+											  result,
+											  cdcPathDir);
 
-		/* store the filename for the timeline history file */
-		strlcpy(system->timelineHistoryFilename, hContext.filename, MAXPGPATH);
+			PQclear(result);
+			clear_results(pgsql);
+
+			if (!hContext.parsedOk)
+			{
+				log_warn("Failed to parse result from TIMELINE_HISTORY %d",
+						 system->timeline);
+			}
+			else
+			{
+				/* store the filename for the timeline history file */
+				strlcpy(system->timelineHistoryFilename,
+						hContext.filename,
+						MAXPGPATH);
+			}
+		}
 	}
 
 	if (connIsOurs)
@@ -325,8 +335,10 @@ parse_timeline_history_file(char *filename,
 		.prevend = InvalidXLogRecPtr
 	};
 
-	/* step 2: iterate over the file */
-	if (currentTimeline > 1)
+	/* step 2: iterate over the file if timeline history was fetched */
+	if (currentTimeline > 1 &&
+		filename != NULL &&
+		!IS_EMPTY_STRING_BUFFER(filename))
 	{
 		if (!file_iter_lines(filename, &context, register_timeline_hook))
 		{

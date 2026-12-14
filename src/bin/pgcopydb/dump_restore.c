@@ -33,6 +33,9 @@ static bool copydb_copy_database_properties_hook(void *ctx,
 static bool copydb_write_restore_list_hook(void *ctx,
 										   ArchiveContentItem *item);
 
+static bool copydb_acl_is_filtered_out(CopyDataSpec *specs,
+									   ArchiveContentItem *item);
+
 
 /*
  * copydb_objectid_has_been_processed_already returns true when the given
@@ -600,6 +603,54 @@ copydb_target_finalize_schema(CopyDataSpec *specs)
 		return false;
 	}
 
+	/*
+	 * When --defer-indexes --follow was used, STEP 6 was skipped in the clone
+	 * subprocess. Build indexes now using pgcopydb's parallel workers instead
+	 * of letting pg_restore run single-threaded constraint commands.
+	 */
+	if (specs->deferIndexes && specs->follow)
+	{
+		if (specs->runState.deferredIndexesBuilt)
+		{
+			log_info("Skipping deferred index creation, "
+					 "done on a previous run");
+		}
+		else
+		{
+			log_info("Creating deferred indexes and constraints using "
+					 "%d parallel workers", specs->indexJobs);
+
+			if (!summary_start_timing(sourceDB,
+									  TIMING_SECTION_INDEXES_BUILT))
+			{
+				/* errors have already been logged */
+				return false;
+			}
+
+			bool savedSkipVacuum = specs->skipVacuum;
+
+			specs->skipVacuum = true;
+
+			bool ok = copydb_copy_all_indexes(specs);
+
+			specs->skipVacuum = savedSkipVacuum;
+
+			if (!ok)
+			{
+				log_error("Failed to create deferred indexes, "
+						  "see above for details");
+				return false;
+			}
+
+			if (!summary_stop_timing(sourceDB,
+									 TIMING_SECTION_INDEXES_BUILT))
+			{
+				/* errors have already been logged */
+				return false;
+			}
+		}
+	}
+
 	if (!copydb_write_restore_list(specs, PG_DUMP_SECTION_POST_DATA))
 	{
 		log_error("Failed to prepare the pg_restore --use-list catalogs, "
@@ -616,6 +667,17 @@ copydb_target_finalize_schema(CopyDataSpec *specs)
 					   specs->restoreOptions))
 	{
 		/* errors have already been logged */
+		return false;
+	}
+
+	/*
+	 * Create FK constraints directly. FK CONSTRAINT entries were filtered
+	 * out of the pg_restore list; pgcopydb handles them here with automatic
+	 * NOT VALID retry when pre-existing data violations are found (23503).
+	 */
+	if (!copydb_create_fk_constraints(specs))
+	{
+		log_error("Failed to create FK constraints, see above for details");
 		return false;
 	}
 
@@ -868,6 +930,16 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
 	}
 
 	/*
+	 * Always skip FK CONSTRAINT objects from pg_restore. pgcopydb handles
+	 * FK constraint creation directly with automatic NOT VALID retry (23503).
+	 */
+	if (item->desc == ARCHIVE_TAG_FK_CONSTRAINT)
+	{
+		skip = true;
+		log_notice("Skipping FK CONSTRAINT \"%s\" (handled by pgcopydb)", name);
+	}
+
+	/*
 	 * Always skip the "pgcopydb" schema itself, anything living in it
 	 * (currently just the event trigger function from `pgcopydb stream
 	 * event-trigger`, see defaults.h), and the event trigger itself:
@@ -946,6 +1018,50 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
 	{
 		skip = true;
 		log_debug("Skipping COMMENT ON EXTENSION \"%s\"", name);
+	}
+
+	/*
+	 * Skip PUBLICATION, PUBLICATION TABLE, and PUBLICATION TABLES IN SCHEMA
+	 * when --skip-publications has been used.
+	 */
+	if (!skip && specs->skipPublications &&
+		(item->desc == ARCHIVE_TAG_PUBLICATION ||
+		 item->desc == ARCHIVE_TAG_PUBLICATION_TABLE ||
+		 item->desc == ARCHIVE_TAG_PUBLICATION_TABLES_IN_SCHEMA ||
+		 (item->isCompositeTag &&
+		  item->objectType == ARCHIVE_TAG_PUBLICATION)))
+	{
+		skip = true;
+		log_notice("Skipping PUBLICATION \"%s\"", name);
+	}
+
+	/*
+	 * Skip POLICY, ROW SECURITY, and COMMENT ON POLICY when
+	 * --skip-row-security has been used.
+	 */
+	if (!skip && specs->skipRowSecurity &&
+		(item->desc == ARCHIVE_TAG_POLICY ||
+		 item->desc == ARCHIVE_TAG_ROW_SECURITY ||
+		 (item->isCompositeTag &&
+		  item->tagKind == ARCHIVE_TAG_KIND_COMMENT &&
+		  item->objectType == ARCHIVE_TAG_POLICY)))
+	{
+		skip = true;
+		log_notice("Skipping %s \"%s\"", item->description, name);
+	}
+
+	/*
+	 * Skip BLOB / LARGE OBJECT pre-data entries and their comments/ACLs when
+	 * --skip-large-objects has been used.
+	 */
+	if (!skip && specs->skipLargeObjects &&
+		(item->desc == ARCHIVE_TAG_BLOB ||
+		 item->desc == ARCHIVE_TAG_LARGE_OBJECT ||
+		 (item->isCompositeTag &&
+		  item->objectType == ARCHIVE_TAG_LARGE_OBJECT)))
+	{
+		skip = true;
+		log_notice("Skipping %s \"%s\"", item->description, name);
 	}
 
 	/*
@@ -1102,6 +1218,23 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
 				  item->restoreListName);
 	}
 
+	/*
+	 * Filter ACLs for extension-owned objects or filtered schemas.
+	 * ACL entries have objectOid == 0, so check by schema/extension name.
+	 */
+	if (!skip &&
+		item->isCompositeTag &&
+		item->tagKind == ARCHIVE_TAG_KIND_ACL &&
+		item->objectOid == 0 &&
+		copydb_acl_is_filtered_out(specs, item))
+	{
+		skip = true;
+
+		log_notice("Skipping ACL for filtered object: %s %s",
+				   item->description,
+				   item->restoreListName != NULL ? item->restoreListName : "");
+	}
+
 	PQExpBuffer buf = createPQExpBuffer();
 
 	printfPQExpBuffer(buf, "%s%d; %u %u %s %s\n",
@@ -1130,4 +1263,51 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
 	destroyPQExpBuffer(buf);
 
 	return true;
+}
+
+
+/*
+ * copydb_acl_is_filtered_out checks if an ACL statement references an
+ * extension-owned object or filtered extension/schema by looking up the
+ * schema or extension name in the filter table.
+ */
+static bool
+copydb_acl_is_filtered_out(CopyDataSpec *specs, ArchiveContentItem *item)
+{
+	DatabaseCatalog *filtersDB = &(specs->catalogs.filter);
+	const char *candidate = NULL;
+
+	if (item->hasNamespace && !IS_EMPTY_STRING_BUFFER(item->nspname))
+	{
+		candidate = item->nspname;
+	}
+	else if ((item->objectType == ARCHIVE_TAG_SCHEMA ||
+			  item->objectType == ARCHIVE_TAG_EXTENSION) &&
+			 !IS_EMPTY_STRING_BUFFER(item->name))
+	{
+		candidate = item->name;
+	}
+	else
+	{
+		return false;
+	}
+
+	CatalogFilter result = { 0 };
+
+	if (!catalog_lookup_filter_by_rlname(filtersDB, &result, candidate))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	if (!IS_EMPTY_STRING_BUFFER(result.restoreListName) &&
+		(streq(result.kind, "extension") ||
+		 streq(result.kind, "extension-object")))
+	{
+		log_debug("ACL filtered for \"%s\" (matches %s)",
+				  candidate, result.kind);
+		return true;
+	}
+
+	return false;
 }

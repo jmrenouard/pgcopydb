@@ -240,6 +240,22 @@ pgsql_set_interactive_retry_policy(ConnectionRetryPolicy *retryPolicy)
 }
 
 
+/*
+ * pgsql_set_copy_retry_policy sets the retry policy for COPY worker
+ * connections: 5-minute timeout, 30s sleep cap, 500ms base. This gives
+ * COPY workers a much longer window to reconnect after source outages.
+ */
+void
+pgsql_set_copy_retry_policy(ConnectionRetryPolicy *retryPolicy)
+{
+	(void) pgsql_set_retry_policy(retryPolicy,
+								  COPY_WORKER_PING_RETRY_TIMEOUT,
+								  -1, /* unbounded number of attempts */
+								  COPY_WORKER_PING_RETRY_CAP_SLEEP_TIME,
+								  COPY_WORKER_PING_RETRY_BASE_SLEEP_TIME);
+}
+
+
 #define min(a, b) (a < b ? a : b)
 
 /*
@@ -2119,13 +2135,28 @@ pgsql_sync_pipeline(PGSQL *pgsql)
 			if (res == NULL)
 			{
 				/*
-				 * NULL represents a end of result for a single query, but we are
-				 * in pipeline mode and we can have multiple results.
+				 * End of results for this statement. In pipeline mode
+				 * there may be more results pending for later statements.
 				 *
-				 * We need to continue consuming until we get a SYNC message.
+				 * We must call PQconsumeInput here to update connection
+				 * state: on a dead connection PQisBusy stays 0 and
+				 * PQgetResult returns NULL forever without PQconsumeInput
+				 * being called -- an infinite spin loop.
 				 */
+				if (PQconsumeInput(conn) == 0 ||
+					PQstatus(conn) == CONNECTION_BAD)
+				{
+					(void) pgcopy_log_error(pgsql, NULL,
+											"connection was lost during pipeline sync");
+					pgsql_finish(pgsql);
+					return false;
+				}
 
-				continue;
+				if (PQisBusy(conn) == 0)
+				{
+					continue; /* more results buffered, keep consuming */
+				}
+				break; /* no more buffered; wait for server in outer loop */
 			}
 
 			results++;
@@ -2455,39 +2486,51 @@ pgsql_execute_log_error(PGSQL *pgsql,
 		pgsql->connectionType == PGSQL_CONN_SOURCE ? "SOURCE" : "TARGET";
 
 	/*
-	 * PostgreSQL Error message might contain several lines. Log each of
-	 * them as a separate ERROR line here.
+	 * When the connection is already gone (e.g. an async teardown in
+	 * pgsql_fetch_results already logged the real error and called
+	 * pgsql_finish), PQerrorMessage(NULL) returns "connection pointer is
+	 * NULL". Skip the libpq message/PID block in that case and use a backend
+	 * PID of 0, while still logging the SQL query/params context below.
 	 */
-	char *message = PQerrorMessage(pgsql->connection);
+	int backendPID = pgsql->connection ? PQbackendPID(pgsql->connection) : 0;
 
-	LinesBuffer lbuf = { 0 };
-
-	/*
-	 * PostgreSQL error message could be a static memory area in the
-	 * code, in which case we are not allowed to edit the text and inject
-	 * newlines. Duplicate the memory area before manipulating it.
-	 *
-	 * Also, because we use the Boehm GC lib, refrain from manually calling
-	 * free() on the newly allocated memory area.
-	 */
-	if (message != NULL)
+	if (pgsql->connection != NULL)
 	{
-		/* make sure message is writable by splitLines */
-		message = strdup(message);
-	}
+		/*
+		 * PostgreSQL Error message might contain several lines. Log each of
+		 * them as a separate ERROR line here.
+		 */
+		char *message = PQerrorMessage(pgsql->connection);
 
-	if (!splitLines(&lbuf, message))
-	{
-		/* errors have already been logged */
-		return;
-	}
+		LinesBuffer lbuf = { 0 };
 
-	for (uint64_t lineNumber = 0; lineNumber < lbuf.count; lineNumber++)
-	{
-		log_error("[%s %d] %s",
-				  endpoint,
-				  PQbackendPID(pgsql->connection),
-				  lbuf.lines[lineNumber]);
+		/*
+		 * PostgreSQL error message could be a static memory area in the
+		 * code, in which case we are not allowed to edit the text and inject
+		 * newlines. Duplicate the memory area before manipulating it.
+		 *
+		 * Also, because we use the Boehm GC lib, refrain from manually calling
+		 * free() on the newly allocated memory area.
+		 */
+		if (message != NULL)
+		{
+			/* make sure message is writable by splitLines */
+			message = strdup(message);
+		}
+
+		if (!splitLines(&lbuf, message))
+		{
+			/* errors have already been logged */
+			return;
+		}
+
+		for (uint64_t lineNumber = 0; lineNumber < lbuf.count; lineNumber++)
+		{
+			log_error("[%s %d] %s",
+					  endpoint,
+					  backendPID,
+					  lbuf.lines[lineNumber]);
+		}
 	}
 
 	if (pgsql->logSQL)
@@ -2497,7 +2540,7 @@ pgsql_execute_log_error(PGSQL *pgsql,
 		{
 			log_error("[%s %d] SQL query: %s",
 					  endpoint,
-					  PQbackendPID(pgsql->connection),
+					  backendPID,
 					  sql);
 		}
 
@@ -2505,7 +2548,7 @@ pgsql_execute_log_error(PGSQL *pgsql,
 		{
 			log_error("[%s %d] SQL params: %s",
 					  endpoint,
-					  PQbackendPID(pgsql->connection),
+					  backendPID,
 					  debugParameters->data);
 		}
 	}
@@ -2627,12 +2670,110 @@ is_response_ok(PGresult *result)
 #define SQLSTATE_IS_CONNECTION_EXCEPTION(pgsql) \
 	(pgsql->sqlstate[0] == '0' && pgsql->sqlstate[1] == '8')
 
+/* never widen to Class 57: 57014 query_canceled must not be retried */
+#define SQLSTATE_IS_SESSION_TERMINATION(pgsql) \
+	(strncmp(pgsql->sqlstate, "57P01", 5) == 0 || \
+	 strncmp(pgsql->sqlstate, "57P02", 5) == 0 || \
+	 strncmp(pgsql->sqlstate, "57P03", 5) == 0)
+
 bool
 pgsql_state_is_connection_error(PGSQL *pgsql)
 {
-	return pgsql->connection != NULL &&
-		   (PQstatus(pgsql->connection) == CONNECTION_BAD ||
-			SQLSTATE_IS_CONNECTION_EXCEPTION(pgsql));
+	if (pgsql->connection != NULL &&
+		PQstatus(pgsql->connection) == CONNECTION_BAD)
+	{
+		return true;
+	}
+
+	return pgsql->status == PG_CONNECTION_BAD ||
+		   SQLSTATE_IS_CONNECTION_EXCEPTION(pgsql) ||
+		   SQLSTATE_IS_SESSION_TERMINATION(pgsql);
+}
+
+
+/*
+ * pgsql_is_permissions_error returns true when the last error on this
+ * connection was an authorization or privilege failure. These errors should
+ * not be retried -- they require manual intervention (e.g. migration user
+ * was revoked).
+ *
+ * SQLSTATE class 28 = invalid_authorization_specification
+ * SQLSTATE 42501   = insufficient_privilege
+ */
+bool
+pgsql_is_permissions_error(PGSQL *pgsql)
+{
+	return (pgsql->sqlstate[0] == '2' && pgsql->sqlstate[1] == '8') ||
+		   strncmp(pgsql->sqlstate, "42501", 5) == 0;
+}
+
+
+/*
+ * pgsql_is_origin_in_use_error returns true when the last error was
+ * SQLSTATE 55006 (object_in_use), which occurs when another backend
+ * already holds the replication origin session. This is retriable: the
+ * caller should terminate the blocking backend and retry.
+ */
+bool
+pgsql_is_origin_in_use_error(PGSQL *pgsql)
+{
+	return strncmp(pgsql->sqlstate, "55006", 5) == 0;
+}
+
+
+/*
+ * pgsql_terminate_origin_holder terminates the backend that holds the
+ * replication origin session. The holder PID is extracted from the 55006
+ * error message on applyConn -- PostgreSQL includes it verbatim:
+ * "replication origin with ID N is already active for PID N".
+ */
+bool
+pgsql_terminate_origin_holder(PGSQL *pgsql, PGSQL *applyConn,
+							  const char *nodeName)
+{
+	const char *errMsg = PQerrorMessage(applyConn->connection);
+	const char *marker =
+		(errMsg != NULL) ? strstr(errMsg, "active for PID ") : NULL;
+
+	if (marker == NULL)
+	{
+		log_warn("Cannot identify backend holding replication origin \"%s\": "
+				 "PID not found in error message",
+				 nodeName);
+		return false;
+	}
+
+	char *endptr = NULL;
+	long holderPid = strtol(marker + strlen("active for PID "), &endptr, 10);
+
+	if (holderPid <= 0 || endptr == marker + strlen("active for PID "))
+	{
+		log_warn("Cannot identify backend holding replication origin \"%s\": "
+				 "parsed PID %ld is invalid",
+				 nodeName, holderPid);
+		return false;
+	}
+
+	log_info("Terminating PID %ld holding replication origin \"%s\"",
+			 holderPid, nodeName);
+
+	const char *sql = "SELECT pg_terminate_backend($1)";
+	int paramCount = 1;
+	Oid paramTypes[1] = { INT4OID };
+	char pidStr[12];
+	sformat(pidStr, sizeof(pidStr), "%ld", holderPid);
+	const char *paramValues[1] = { pidStr };
+
+	if (!pgsql_execute_with_params(pgsql, sql,
+								   paramCount, paramTypes, paramValues,
+								   NULL, NULL))
+	{
+		log_warn("Failed to terminate PID %ld holding replication origin \"%s\"",
+				 holderPid, nodeName);
+		return false;
+	}
+
+	return true;
 }
 
 
@@ -3399,6 +3540,10 @@ pgcopy_log_error(PGSQL *pgsql, PGresult *res, const char *context)
 			strlcpy(pgsql->sqlstate, sqlstate, sizeof(pgsql->sqlstate));
 		}
 	}
+	else
+	{
+		pgsql->sqlstate[0] = '\0';
+	}
 
 	char *endpoint =
 		pgsql->connectionType == PGSQL_CONN_SOURCE ? "SOURCE" : "TARGET";
@@ -3434,6 +3579,11 @@ pgcopy_log_error(PGSQL *pgsql, PGresult *res, const char *context)
 	if (res != NULL)
 	{
 		PQclear(res);
+	}
+
+	if (PQstatus(pgsql->connection) == CONNECTION_BAD)
+	{
+		pgsql->status = PG_CONNECTION_BAD;
 	}
 
 	clear_results(pgsql);
@@ -5325,14 +5475,28 @@ pgsql_stream_logical(LogicalStreamClient *client, LogicalStreamContext *context)
 
 			client->last_status = client->now;
 
-			/* the endpos target might have been updated in the past */
+			/*
+			 * The endpos target might have been updated from the
+			 * sentinel after we already streamed past it. When this
+			 * happens, stop streaming -- we have all the WAL we need.
+			 */
 			if (context->endpos != InvalidXLogRecPtr &&
-				context->endpos <= cur_record_lsn)
+				context->endpos <= client->current.written_lsn)
 			{
-				log_warn("New endpos %X/%X is in the past, current "
-						 "record LSN is %X/%X",
-						 LSN_FORMAT_ARGS(context->endpos),
-						 LSN_FORMAT_ARGS(cur_record_lsn));
+				log_info("Streamed up to write_lsn %X/%X, "
+						 "flush_lsn %X/%X, stopping: "
+						 "endpos is %X/%X",
+						 LSN_FORMAT_ARGS(client->current.written_lsn),
+						 LSN_FORMAT_ARGS(client->current.flushed_lsn),
+						 LSN_FORMAT_ARGS(context->endpos));
+
+				if (!flushAndSendFeedback(client, context))
+				{
+					goto error;
+				}
+				prepareToTerminate(client, false, cur_record_lsn);
+				time_to_abort = true;
+				break;
 			}
 		}
 
@@ -5761,6 +5925,7 @@ pgsql_stream_log_error(PGSQL *pgsql, PGresult *res, const char *message)
 	}
 
 	clear_results(pgsql);
+	pgsql->status = PG_CONNECTION_BAD;
 	pgsql_finish(pgsql);
 }
 
@@ -6435,6 +6600,25 @@ typedef struct PublicationTableListContext
 } PublicationTableListContext;
 
 static void
+appendQuotedIdentPub(PQExpBuffer buf, const char *ident)
+{
+	appendPQExpBufferChar(buf, '"');
+
+	for (const char *p = ident; *p; p++)
+	{
+		if (*p == '"')
+		{
+			appendPQExpBufferChar(buf, '"');
+		}
+
+		appendPQExpBufferChar(buf, *p);
+	}
+
+	appendPQExpBufferChar(buf, '"');
+}
+
+
+static void
 publication_table_list_parse(void *ctx, PGresult *result)
 {
 	PublicationTableListContext *context = (PublicationTableListContext *) ctx;
@@ -6442,16 +6626,17 @@ publication_table_list_parse(void *ctx, PGresult *result)
 
 	for (int i = 0; i < nTuples; i++)
 	{
-		char *schemaname = PQgetvalue(result, i, 0);
-		char *tablename = PQgetvalue(result, i, 1);
+		char *nspname = PQgetvalue(result, i, 0);
+		char *relname = PQgetvalue(result, i, 1);
 
 		if (context->hasTable)
 		{
 			appendPQExpBufferStr(context->tableList, ", ");
 		}
 
-		appendPQExpBuffer(context->tableList, "\"%s\".\"%s\"",
-						  schemaname, tablename);
+		appendQuotedIdentPub(context->tableList, nspname);
+		appendPQExpBufferChar(context->tableList, '.');
+		appendQuotedIdentPub(context->tableList, relname);
 		context->hasTable = true;
 	}
 }
@@ -6477,22 +6662,31 @@ appendStringLiteralPub(PQExpBuffer buf, const char *str)
 }
 
 
-bool
-pgsql_create_publication(PGSQL *pgsql, const char *pubName,
-						 SourceFilters *filters)
+/*
+ * publication_append_table_query appends the query that lists the tables to
+ * publish. The caller provides the SELECT clause so that the table list and
+ * the pre-flight privilege check always see the same set of tables.
+ */
+static void
+publication_append_table_query(PQExpBuffer query,
+							   const char *selectClause,
+							   SourceFilters *filters)
 {
-	PQExpBuffer query = createPQExpBuffer();
-	if (query == NULL)
-	{
-		log_error(ALLOCATION_FAILED_ERROR);
-		return false;
-	}
-
+	/*
+	 * Only ordinary and partitioned tables can be published. Reading
+	 * pg_class/pg_namespace directly avoids the pg_tables view, which does not
+	 * report the relkind we need to filter on.
+	 */
+	appendPQExpBufferStr(query, selectClause);
 	appendPQExpBufferStr(query,
-						 "SELECT schemaname, tablename"
-						 " FROM pg_tables"
-						 " WHERE schemaname NOT IN"
-						 " ('pg_catalog', 'information_schema', 'pgcopydb')");
+						 "  FROM pg_class c"
+						 "  JOIN pg_namespace n ON n.oid = c.relnamespace"
+						 " WHERE c.relkind IN ('r', 'p')"
+						 "   AND c.relpersistence = 'p'"
+						 "   AND n.nspname NOT IN "
+						 "('pg_catalog', 'information_schema', 'pgcopydb')"
+						 "   AND n.nspname NOT LIKE 'pg_toast%'"
+						 "   AND n.nspname NOT LIKE 'pg_temp%'");
 
 	if (filters != NULL)
 	{
@@ -6513,7 +6707,7 @@ pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 					appendPQExpBufferStr(query, " OR ");
 				}
 
-				appendPQExpBufferStr(query, "schemaname = ");
+				appendPQExpBufferStr(query, "n.nspname = ");
 				appendStringLiteralPub(query,
 									   filters->includeOnlySchemaList.array[i].nspname);
 				firstCond = false;
@@ -6526,10 +6720,10 @@ pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 					appendPQExpBufferStr(query, " OR ");
 				}
 
-				appendPQExpBufferStr(query, "(schemaname = ");
+				appendPQExpBufferStr(query, "(n.nspname = ");
 				appendStringLiteralPub(query,
 									   filters->includeOnlyTableList.array[i].nspname);
-				appendPQExpBufferStr(query, " AND tablename = ");
+				appendPQExpBufferStr(query, " AND c.relname = ");
 				appendStringLiteralPub(query,
 									   filters->includeOnlyTableList.array[i].relname);
 				appendPQExpBufferChar(query, ')');
@@ -6538,7 +6732,7 @@ pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 
 			if (firstCond)
 			{
-				/* No include entries: include nothing → publication FOR ALL TABLES won't work */
+				/* No include entries: include nothing */
 				appendPQExpBufferStr(query, "false");
 			}
 
@@ -6554,28 +6748,46 @@ pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 		{
 			for (int i = 0; i < filters->excludeSchemaList.count; i++)
 			{
-				appendPQExpBufferStr(query, " AND schemaname != ");
+				appendPQExpBufferStr(query, " AND n.nspname != ");
 				appendStringLiteralPub(query,
 									   filters->excludeSchemaList.array[i].nspname);
 			}
 
 			for (int i = 0; i < filters->excludeTableList.count; i++)
 			{
-				appendPQExpBufferStr(query,
-									 " AND NOT (schemaname = ");
+				appendPQExpBufferStr(query, " AND NOT (n.nspname = ");
 				appendStringLiteralPub(query,
 									   filters->excludeTableList.array[i].nspname);
-				appendPQExpBufferStr(query, " AND tablename = ");
+				appendPQExpBufferStr(query, " AND c.relname = ");
 				appendStringLiteralPub(query,
 									   filters->excludeTableList.array[i].relname);
 				appendPQExpBufferChar(query, ')');
 			}
 		}
 	}
+}
 
-	appendPQExpBufferStr(query, " ORDER BY schemaname, tablename");
+
+bool
+pgsql_create_publication(PGSQL *pgsql, const char *pubName,
+						 SourceFilters *filters)
+{
+	PQExpBuffer query = createPQExpBuffer();
+
+	if (query == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	publication_append_table_query(query,
+								   "SELECT n.nspname, c.relname",
+								   filters);
+
+	appendPQExpBufferStr(query, " ORDER BY n.nspname, c.relname");
 
 	PQExpBuffer tableList = createPQExpBuffer();
+
 	if (tableList == NULL)
 	{
 		log_error(ALLOCATION_FAILED_ERROR);
@@ -6599,6 +6811,7 @@ pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 	destroyPQExpBuffer(query);
 
 	PQExpBuffer sql = createPQExpBuffer();
+
 	if (sql == NULL)
 	{
 		log_error(ALLOCATION_FAILED_ERROR);
@@ -6606,15 +6819,25 @@ pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 		return false;
 	}
 
-	if (ctx.hasTable)
+	/*
+	 * A publication with no table decodes no change at all. Fail here instead
+	 * of streaming an empty change set for the whole migration.
+	 */
+	if (!ctx.hasTable)
 	{
-		appendPQExpBuffer(sql, "CREATE PUBLICATION \"%s\" FOR TABLE %s",
-						  pubName, tableList->data);
+		log_error("Failed to create publication \"%s\": the source database "
+				  "has no table to publish", pubName);
+		log_info("The pgoutput plugin only decodes the tables of a "
+				 "publication, so a publication with no table would stream "
+				 "no change; review the filters in use");
+		destroyPQExpBuffer(tableList);
+		destroyPQExpBuffer(sql);
+		return false;
 	}
-	else
-	{
-		appendPQExpBuffer(sql, "CREATE PUBLICATION \"%s\"", pubName);
-	}
+
+	appendPQExpBufferStr(sql, "CREATE PUBLICATION ");
+	appendQuotedIdentPub(sql, pubName);
+	appendPQExpBuffer(sql, " FOR TABLE %s", tableList->data);
 
 	destroyPQExpBuffer(tableList);
 
@@ -6622,7 +6845,9 @@ pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 	log_debug("%s", sql->data);
 
 	bool result = pgsql_execute(pgsql, sql->data);
+
 	destroyPQExpBuffer(sql);
+
 	return result;
 }
 
@@ -6633,11 +6858,220 @@ pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 bool
 pgsql_drop_publication(PGSQL *pgsql, const char *pubName)
 {
-	char sql[BUFSIZE];
-	sformat(sql, sizeof(sql), "DROP PUBLICATION IF EXISTS \"%s\"", pubName);
+	PQExpBuffer sql = createPQExpBuffer();
+
+	if (sql == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	appendPQExpBufferStr(sql, "DROP PUBLICATION IF EXISTS ");
+	appendQuotedIdentPub(sql, pubName);
 
 	log_info("Dropping publication \"%s\"", pubName);
-	return pgsql_execute(pgsql, sql);
+
+	bool result = pgsql_execute(pgsql, sql->data);
+
+	destroyPQExpBuffer(sql);
+
+	return result;
+}
+
+
+/*
+ * pgsql_publication_exists checks that a publication with the given name
+ * exists on the source server.
+ */
+bool
+pgsql_publication_exists(PGSQL *pgsql, const char *pubName, bool *exists)
+{
+	SingleValueResultContext context = { { 0 }, PGSQL_RESULT_BOOL, false };
+
+	char *sql =
+		"SELECT true FROM pg_publication WHERE pubname = $1";
+
+	Oid paramTypes[1] = { TEXTOID };
+	const char *paramValues[1] = { pubName };
+
+	if (!pgsql_execute_with_params(pgsql, sql,
+								   1, paramTypes, paramValues,
+								   &context, &parseSingleValueResult))
+	{
+		return false;
+	}
+
+	*exists = context.parsedOk && context.boolVal;
+
+	return true;
+}
+
+
+/*
+ * pgsql_check_publication_privileges collects the privileges that explain why
+ * the source database refused CREATE PUBLICATION.
+ */
+typedef struct PublicationPrivilegesContext
+{
+	PublicationPrivileges *privs;
+	bool parsedOk;
+} PublicationPrivilegesContext;
+
+
+static void
+parsePublicationRolePrivileges(void *ctx, PGresult *result)
+{
+	PublicationPrivilegesContext *context = (PublicationPrivilegesContext *) ctx;
+
+	if (PQntuples(result) != 1)
+	{
+		log_error("Query returned %d rows, expected 1", PQntuples(result));
+		context->parsedOk = false;
+		return;
+	}
+
+	if (PQnfields(result) != 4)
+	{
+		log_error("Query returned %d columns, expected 4", PQnfields(result));
+		context->parsedOk = false;
+		return;
+	}
+
+	PublicationPrivileges *privs = context->privs;
+
+	strlcpy(privs->rolename, PQgetvalue(result, 0, 0), sizeof(privs->rolename));
+	strlcpy(privs->dbname, PQgetvalue(result, 0, 1), sizeof(privs->dbname));
+
+	privs->canCreateInDatabase = (*(PQgetvalue(result, 0, 2))) == 't';
+	privs->isSuperuser = (*(PQgetvalue(result, 0, 3))) == 't';
+
+	context->parsedOk = true;
+}
+
+
+static void
+parsePublicationTablePrivileges(void *ctx, PGresult *result)
+{
+	PublicationPrivilegesContext *context = (PublicationPrivilegesContext *) ctx;
+
+	if (PQntuples(result) != 1)
+	{
+		log_error("Query returned %d rows, expected 1", PQntuples(result));
+		context->parsedOk = false;
+		return;
+	}
+
+	if (PQnfields(result) != 3)
+	{
+		log_error("Query returned %d columns, expected 3", PQnfields(result));
+		context->parsedOk = false;
+		return;
+	}
+
+	PublicationPrivileges *privs = context->privs;
+	int errors = 0;
+
+	/* 1. count of tables to publish */
+	if (!stringToInt64(PQgetvalue(result, 0, 0), &(privs->tableCount)))
+	{
+		log_error("Invalid table count \"%s\"", PQgetvalue(result, 0, 0));
+		++errors;
+	}
+
+	/* 2. count of those tables the current role does not own */
+	if (!stringToInt64(PQgetvalue(result, 0, 1), &(privs->notOwnedCount)))
+	{
+		log_error("Invalid table count \"%s\"", PQgetvalue(result, 0, 1));
+		++errors;
+	}
+
+	/* 3. one example of a table the current role does not own, may be NULL */
+	if (!PQgetisnull(result, 0, 2))
+	{
+		strlcpy(privs->notOwnedExample,
+				PQgetvalue(result, 0, 2),
+				sizeof(privs->notOwnedExample));
+	}
+
+	if (errors > 0)
+	{
+		context->parsedOk = false;
+		return;
+	}
+
+	context->parsedOk = true;
+}
+
+
+bool
+pgsql_check_publication_privileges(PGSQL *pgsql,
+								   SourceFilters *filters,
+								   PublicationPrivileges *privs)
+{
+	PublicationPrivilegesContext context = { privs, false };
+
+	char *rolePrivilegesQuery =
+		"SELECT current_user::text, "
+		"       current_database()::text, "
+		"       has_database_privilege(current_database(), 'CREATE'), "
+		"       coalesce("
+		"         (SELECT rolsuper FROM pg_roles WHERE rolname = current_user), "
+		"         false)";
+
+	if (!pgsql_execute_with_params(pgsql, rolePrivilegesQuery,
+								   0, NULL, NULL,
+								   &context, &parsePublicationRolePrivileges))
+	{
+		return false;
+	}
+
+	if (!context.parsedOk)
+	{
+		log_error("Failed to check the publication privileges of the "
+				  "source database, see above for details");
+		return false;
+	}
+
+	PQExpBuffer query = createPQExpBuffer();
+
+	if (query == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	publication_append_table_query(
+		query,
+		"SELECT count(*), "
+		"       count(*) FILTER (WHERE NOT pg_has_role(current_user, "
+		"                                              c.relowner, 'USAGE')), "
+		"       min(format('%I.%I owned by %I', "
+		"                  n.nspname, c.relname, "
+		"                  pg_get_userbyid(c.relowner))) "
+		"         FILTER (WHERE NOT pg_has_role(current_user, "
+		"                                       c.relowner, 'USAGE')) ",
+		filters);
+
+	context.parsedOk = false;
+
+	if (!pgsql_execute_with_params(pgsql, query->data,
+								   0, NULL, NULL,
+								   &context, &parsePublicationTablePrivileges))
+	{
+		destroyPQExpBuffer(query);
+		return false;
+	}
+
+	destroyPQExpBuffer(query);
+
+	if (!context.parsedOk)
+	{
+		log_error("Failed to check the table ownership of the source "
+				  "database, see above for details");
+		return false;
+	}
+
+	return true;
 }
 
 

@@ -50,6 +50,7 @@ typedef struct TestDecodingColumns
 	uint32_t oid;
 	char *colnameStart;
 	int colnameLen;
+	char *typname;
 	char *valueStart;
 	int valueLen;
 	bool isQuoted;
@@ -997,6 +998,15 @@ parseNextColumn(TestDecodingColumns *cols,
 
 	sformat(typname, sizeof(typname), "%.*s", typLen, typStart);
 
+	cols->isQuoted = false;
+	cols->typname = strdup(typname);
+
+	if (cols->typname == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
 	cols->colnameStart = ptr;
 	cols->colnameLen = typA - ptr;
 
@@ -1181,6 +1191,7 @@ listToTuple(LogicalMessageTuple *tuple, TestDecodingColumns *cols, int count)
 		LogicalMessageAttribute *attr = &(tuple->attributes.array[i]);
 
 		attr->attname = strndup(cur->colnameStart, cur->colnameLen);
+		attr->typname = cur->typname;
 		valueColumn->oid = TEXTOID;
 
 		if (cur->valueStart == NULL)
@@ -1218,27 +1229,24 @@ listToTuple(LogicalMessageTuple *tuple, TestDecodingColumns *cols, int count)
 				return false;
 			}
 
-			/* copy the string contents without the surrounding quotes */
-			for (int pidx = 0, vidx = 0; pidx < cur->valueLen; pidx++)
+			/*
+			 * Un-double the single-quotes: PostgreSQL doubles them as an escape
+			 * mechanism, so '' becomes '. Handle consecutive pairs correctly
+			 * ('''' -> '') and avoid reading past cur->valueLen.
+			 */
+			for (int src = 0, dst = 0; src < cur->valueLen; src++)
 			{
-				char *ptr = cur->valueStart + pidx;
-				char *nxt = cur->valueStart + pidx + 1;
-
-				/*
-				 * Unescape doubled single-quotes ('' → '), but only when
-				 * the second quote is not the closing delimiter of the
-				 * value.  Without the bounds check, a value ending in a
-				 * single-quote (e.g. "test'", encoded as 'test''' in the
-				 * stream) would have its final character silently dropped:
-				 * the trailing ' would be consumed as the first half of an
-				 * escaped pair rather than treated as a literal character.
-				 */
-				if (*ptr == '\'' && *nxt == '\'' && pidx < cur->valueLen - 1)
+				if (cur->valueStart[src] == '\'' &&
+					(src + 1) < cur->valueLen &&
+					cur->valueStart[src + 1] == '\'')
 				{
-					continue;
+					valueColumn->val.str[dst++] = '\'';
+					src++;
 				}
-
-				valueColumn->val.str[vidx++] = *ptr;
+				else
+				{
+					valueColumn->val.str[dst++] = cur->valueStart[src];
+				}
 			}
 		}
 		else

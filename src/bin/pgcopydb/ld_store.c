@@ -30,7 +30,7 @@
  * ld_store_replaydb_filename_from_outputdb derives the replay.db path from the
  * output.db path by suffix substitution ("-output.db" -> "-replay.db").
  */
-static void
+void
 ld_store_replaydb_filename_from_outputdb(const char *outputFile,
 										 char *replayFile,
 										 size_t replayFileSize)

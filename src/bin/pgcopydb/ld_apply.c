@@ -22,6 +22,7 @@
 #include "cli_root.h"
 #include "copydb.h"
 #include "env_utils.h"
+#include "filtering.h"
 #include "ld_store.h"
 #include "ld_stream.h"
 #include "lock_utils.h"
@@ -33,6 +34,16 @@
 #include "signals.h"
 #include "string_utils.h"
 #include "summary.h"
+
+/*
+ * libpq memmoves its whole outstanding buffer contents on every partial send
+ * and read, making apply quadratic in the pipeline backlog size. Sync the
+ * pipeline every time this many bytes were sent, mid-transaction included.
+ */
+#define PIPELINE_BYTES_SYNC_THRESHOLD (1024 * 1024)
+
+/* per-statement allowance for protocol framing and result traffic */
+#define PIPELINE_STMT_OVERHEAD 64
 
 GUC applySettingsSync[] = {
 	COMMON_GUC_SETTINGS,
@@ -58,6 +69,10 @@ static bool writeTxnCommitMetadata(LogicalMessageMetadata *mesg, const char *dir
 
 static bool setupConnection(PGSQL *pgsql, StreamApplyContext *context);
 static bool stream_apply_load_target_relkinds(StreamApplyContext *context);
+
+static bool extractTableNameFromPrepare(const char *stmt,
+										char *nspname, size_t nspnameSize,
+										char *relname, size_t relnameSize);
 
 static bool stream_apply_dml(StreamApplyContext *context, ReplayDBStmt *s);
 static bool stream_apply_txn_dml(StreamApplyContext *context, ReplayDBStmt *s);
@@ -134,19 +149,112 @@ stream_apply_catchup(StreamSpecs *specs)
 	if (!stream_transform_context_init(specs))
 	{
 		log_error("Failed to initialize inline transform context");
+		(void) stream_apply_cleanup(&context);
 		return false;
 	}
 
 	/*
-	 * The single apply driver loop (stream_apply_replaydb) performs the inline
-	 * transform stage itself, one dispatch per iteration, so there is no
-	 * separate pre-loop transform pass: the first iteration primes replayDB
-	 * from whatever outputDB already contains, and a mid-transaction endpos is
-	 * handled inside the loop like any other terminal condition.
+	 * Run the apply driver loop, reconnecting with exponential backoff up to
+	 * STREAM_RECONNECT_MAX_TOTAL_SECS on transient target connection losses
+	 * (resets whenever previousLSN advances). Initial setup failure above
+	 * still fails immediately so misconfigured URIs do not hang.
 	 */
 	(void) pipeline_state_start(specs->sourceDB, "apply", context.previousLSN);
 
-	bool success = stream_apply_replaydb(specs, &context);
+	bool success = false;
+	int reconnectAttempt = 0;
+	time_t reconnectWindowStart = 0;
+
+	for (;;)
+	{
+		uint64_t attemptStartLSN = context.previousLSN;
+
+		success = stream_apply_replaydb(specs, &context);
+
+		if (success || asked_to_stop || asked_to_stop_fast || asked_to_quit)
+		{
+			break;
+		}
+
+		bool isConnectionError =
+			pgsql_state_is_connection_error(&(context.applyPgConn)) ||
+			pgsql_state_is_connection_error(&(context.controlPgConn));
+
+		bool isPermError =
+			pgsql_is_permissions_error(&(context.applyPgConn)) ||
+			pgsql_is_permissions_error(&(context.controlPgConn));
+
+		if (!isConnectionError || isPermError)
+		{
+			break;
+		}
+
+		if (context.previousLSN > attemptStartLSN)
+		{
+			reconnectWindowStart = 0;
+			reconnectAttempt = 0;
+		}
+
+		time_t now = time(NULL);
+
+		if (reconnectWindowStart == 0)
+		{
+			reconnectWindowStart = now;
+		}
+
+		int elapsed = (int) (now - reconnectWindowStart);
+
+		if (elapsed >= STREAM_RECONNECT_MAX_TOTAL_SECS)
+		{
+			log_error("Failed to reconnect to target after %d minutes, giving up",
+					  STREAM_RECONNECT_MAX_TOTAL_SECS / 60);
+			break;
+		}
+
+		int shift = reconnectAttempt < 16 ? reconnectAttempt : 16;
+		int sleepSecs = STREAM_RECONNECT_BASE_SLEEP_SECS * (1 << shift);
+
+		if (sleepSecs > STREAM_RECONNECT_MAX_SLEEP_SECS)
+		{
+			sleepSecs = STREAM_RECONNECT_MAX_SLEEP_SECS;
+		}
+
+		log_warn("Target connection lost at %X/%X, reconnecting in %ds "
+				 "(attempt %d, %ds/%ds elapsed)",
+				 LSN_FORMAT_ARGS(context.previousLSN),
+				 sleepSecs,
+				 reconnectAttempt + 1,
+				 elapsed,
+				 STREAM_RECONNECT_MAX_TOTAL_SECS);
+
+		++reconnectAttempt;
+
+		(void) stream_apply_cleanup(&context);
+
+		for (int s = 0; s < sleepSecs; s++)
+		{
+			if (asked_to_stop || asked_to_stop_fast || asked_to_quit)
+			{
+				break;
+			}
+			pg_usleep(1000 * 1000);
+		}
+
+		if (asked_to_stop || asked_to_stop_fast || asked_to_quit)
+		{
+			break;
+		}
+
+		memset(&context, 0, sizeof(context));
+
+		if (!stream_apply_setup(specs, &context))
+		{
+			log_warn("Target reconnect setup failed, will retry if budget remains");
+
+			/* restore previousLSN / connection error state for next iteration */
+			context.applyPgConn.status = PG_CONNECTION_BAD;
+		}
+	}
 
 	(void) pipeline_state_end(specs->sourceDB, "apply",
 							  context.previousLSN, success);
@@ -210,6 +318,7 @@ stream_apply_flush_pipeline(StreamApplyContext *context)
 
 	context->confirmedLSN = context->previousLSN;
 	context->pendingTxnCount = 0;
+	context->pipelineBytes = 0;
 	context->lastFlushTime = (uint64_t) time(NULL);
 
 	return true;
@@ -1223,6 +1332,24 @@ stream_apply_transaction(StreamApplyContext *context,
 
 			stream_apply_txn_reset(context);
 
+			if (context->preparedStmt != NULL)
+			{
+				if (!pgsql_execute(applyPgConn, "DEALLOCATE ALL"))
+				{
+					log_warn("Failed to deallocate prepared statements");
+				}
+
+				PreparedStmt *current, *tmp;
+
+				HASH_ITER(hh, context->preparedStmt, current, tmp)
+				{
+					HASH_DEL(context->preparedStmt, current);
+					free(current);
+				}
+
+				context->preparedStmt = NULL;
+			}
+
 			context->appliedGucs = NULL;
 			if (!pgsql_execute(applyPgConn, "ROLLBACK"))
 			{
@@ -1292,6 +1419,29 @@ stream_apply_transaction(StreamApplyContext *context,
 		return false;
 	}
 
+	/*
+	 * Deallocate all prepared statements on the server and clear the
+	 * client-side hash table to prevent 32-bit hash collisions across many
+	 * unique statements over a long migration.
+	 */
+	if (context->preparedStmt != NULL)
+	{
+		if (!pgsql_execute(applyPgConn, "DEALLOCATE ALL"))
+		{
+			log_warn("Failed to deallocate prepared statements");
+		}
+
+		PreparedStmt *current, *tmp;
+
+		HASH_ITER(hh, context->preparedStmt, current, tmp)
+		{
+			HASH_DEL(context->preparedStmt, current);
+			free(current);
+		}
+
+		context->preparedStmt = NULL;
+	}
+
 	context->transactionInProgress = false;
 	context->previousLSN = commitLSN;
 	context->pendingTxnCount += 1;
@@ -1327,6 +1477,7 @@ stream_apply_transaction(StreamApplyContext *context,
 		sync ||
 		containsMessage ||
 		context->pendingTxnCount >= APPLY_PIPELINE_SYNC_MAX_PENDING_TXNS ||
+		context->pipelineBytes >= PIPELINE_BYTES_SYNC_THRESHOLD ||
 		((uint64_t) time(NULL) - context->lastFlushTime) >=
 		APPLY_PIPELINE_SYNC_INTERVAL_SECONDS;
 
@@ -1483,6 +1634,24 @@ stream_apply_abort_open(StreamApplyContext *context)
 			   "COMMIT: replayDB does not hold its rows anymore");
 
 	stream_apply_txn_reset(context);
+
+	if (context->preparedStmt != NULL)
+	{
+		if (!pgsql_execute(&(context->applyPgConn), "DEALLOCATE ALL"))
+		{
+			log_warn("Failed to deallocate prepared statements");
+		}
+
+		PreparedStmt *current, *tmp;
+
+		HASH_ITER(hh, context->preparedStmt, current, tmp)
+		{
+			HASH_DEL(context->preparedStmt, current);
+			free(current);
+		}
+
+		context->preparedStmt = NULL;
+	}
 
 	context->appliedGucs = NULL;
 	context->transactionInProgress = false;
@@ -1896,6 +2065,35 @@ stream_apply_dml(StreamApplyContext *context, ReplayDBStmt *s)
 		json_value_free(js);
 	}
 
+	/*
+	 * Bound the libpq pipeline backlog inside large transactions as well as
+	 * across transactions by tracking bytes queued since the last sync.
+	 */
+	uint64_t sentBytes = PIPELINE_STMT_OVERHEAD;
+
+	if (s->stmt != NULL)
+	{
+		sentBytes += strlen(s->stmt);
+	}
+
+	if (s->data != NULL)
+	{
+		sentBytes += strlen(s->data);
+	}
+
+	context->pipelineBytes += sentBytes;
+
+	if (context->pipelineBytes >= PIPELINE_BYTES_SYNC_THRESHOLD)
+	{
+		if (!pgsql_sync_pipeline(applyPgConn))
+		{
+			log_error("Failed to sync the pipeline, see previous error for details");
+			return false;
+		}
+
+		context->pipelineBytes = 0;
+	}
+
 	return true;
 }
 
@@ -1922,6 +2120,7 @@ stream_apply_setup(StreamSpecs *specs, StreamApplyContext *context)
 	}
 
 	context->logSQL = specs->logSQL;
+	context->filters = &(specs->filters);
 
 	/* wait until the sentinel enables the apply process */
 	if (!stream_apply_wait_for_sentinel(specs, context))
@@ -2236,6 +2435,9 @@ stream_apply_sql(StreamApplyContext *context,
 {
 	PGSQL *applyPgConn = &(context->applyPgConn);
 
+	/* bytes this line hands to libpq; branches that send nothing zero it */
+	uint64_t sentBytes = strlen(sql);
+
 	switch (metadata->action)
 	{
 		case STREAM_ACTION_SWITCH:
@@ -2285,6 +2487,8 @@ stream_apply_sql(StreamApplyContext *context,
 						   LSN_FORMAT_ARGS(context->endpos),
 						   LSN_FORMAT_ARGS(metadata->lsn));
 			}
+
+			sentBytes = 0;
 
 			break;
 		}
@@ -2429,6 +2633,25 @@ stream_apply_sql(StreamApplyContext *context,
 				return false;
 			}
 
+			/* Clean up prepared statements (see COMMIT for explanation) */
+			if (context->preparedStmt != NULL)
+			{
+				if (!pgsql_execute(applyPgConn, "DEALLOCATE ALL"))
+				{
+					log_warn("Failed to deallocate prepared statements");
+				}
+
+				PreparedStmt *current, *tmp;
+
+				HASH_ITER(hh, context->preparedStmt, current, tmp)
+				{
+					HASH_DEL(context->preparedStmt, current);
+					free(current);
+				}
+
+				context->preparedStmt = NULL;
+			}
+
 			/* Reset the transactionInProgress after abort */
 			context->transactionInProgress = false;
 
@@ -2519,6 +2742,24 @@ stream_apply_sql(StreamApplyContext *context,
 			{
 				/* errors have already been logged */
 				return false;
+			}
+
+			if (context->preparedStmt != NULL)
+			{
+				if (!pgsql_execute(applyPgConn, "DEALLOCATE ALL"))
+				{
+					log_warn("Failed to deallocate prepared statements");
+				}
+
+				PreparedStmt *current, *tmp;
+
+				HASH_ITER(hh, context->preparedStmt, current, tmp)
+				{
+					HASH_DEL(context->preparedStmt, current);
+					free(current);
+				}
+
+				context->preparedStmt = NULL;
 			}
 
 			context->transactionInProgress = false;
@@ -2798,6 +3039,38 @@ stream_apply_sql(StreamApplyContext *context,
 
 			if (stmt == NULL)
 			{
+				stmt = (PreparedStmt *) calloc(1, sizeof(PreparedStmt));
+				stmt->hash = hash;
+				stmt->filterOut = metadata->filterOut;
+				stmt->prepared = false;
+
+				char nspname[PG_NAMEDATALEN] = { 0 };
+				char relname[PG_NAMEDATALEN] = { 0 };
+
+				if (extractTableNameFromPrepare(metadata->stmt,
+												nspname, sizeof(nspname),
+												relname, sizeof(relname)))
+				{
+					strlcpy(stmt->nspname, nspname, sizeof(stmt->nspname));
+					strlcpy(stmt->relname, relname, sizeof(stmt->relname));
+				}
+
+				HASH_ADD(hh, stmtHashTable, hash, sizeof(hash), stmt);
+
+				/* HASH_ADD can change the pointer in place, update */
+				context->preparedStmt = stmtHashTable;
+			}
+
+			/* Skip filtered statements - don't prepare or execute them */
+			if (stmt != NULL && stmt->filterOut)
+			{
+				return true;
+			}
+
+			sentBytes = 0;
+
+			if (stmt != NULL && !stmt->prepared)
+			{
 				char name[NAMEDATALEN] = { 0 };
 				sformat(name, sizeof(name), "%x", metadata->hash);
 
@@ -2807,14 +3080,8 @@ stream_apply_sql(StreamApplyContext *context,
 					return false;
 				}
 
-				stmt = (PreparedStmt *) calloc(1, sizeof(PreparedStmt));
-				stmt->hash = hash;
 				stmt->prepared = true;
-
-				HASH_ADD(hh, stmtHashTable, hash, sizeof(hash), stmt);
-
-				/* HASH_ADD can change the pointer in place, update */
-				context->preparedStmt = stmtHashTable;
+				sentBytes = strlen(metadata->stmt);
 			}
 
 			/*
@@ -2895,6 +3162,11 @@ stream_apply_sql(StreamApplyContext *context,
 						 hash);
 			}
 
+			if (stmt != NULL && stmt->filterOut)
+			{
+				return true;
+			}
+
 			char name[NAMEDATALEN] = { 0 };
 			sformat(name, sizeof(name), "%x", metadata->hash);
 
@@ -2943,6 +3215,11 @@ stream_apply_sql(StreamApplyContext *context,
 
 		case STREAM_ACTION_TRUNCATE:
 		{
+			if (metadata->filterOut)
+			{
+				return true;
+			}
+
 			/*
 			 * We still allow continuedTxn, COMMIT message determines whether
 			 * to keep the transaction or abort it.
@@ -3021,6 +3298,22 @@ stream_apply_sql(StreamApplyContext *context,
 
 			return false;
 		}
+	}
+
+	if (sentBytes > 0)
+	{
+		context->pipelineBytes += sentBytes + PIPELINE_STMT_OVERHEAD;
+	}
+
+	if (context->pipelineBytes >= PIPELINE_BYTES_SYNC_THRESHOLD)
+	{
+		if (!pgsql_sync_pipeline(applyPgConn))
+		{
+			log_error("Failed to sync the pipeline, see previous error for details");
+			return false;
+		}
+
+		context->pipelineBytes = 0;
 	}
 
 	return true;
@@ -3168,6 +3461,132 @@ stream_apply_load_target_relkinds(StreamApplyContext *context)
 
 
 /*
+ * extractTableNameFromPrepare extracts schema and table name from PREPARE text.
+ */
+static bool
+extractTableNameFromPrepare(const char *stmt,
+							char *nspname, size_t nspnameSize,
+							char *relname, size_t relnameSize)
+{
+	const char *tableStart = NULL;
+	const char *insertKw = "INSERT INTO ";
+	const char *updateKw = "UPDATE ";
+	const char *deleteKw = "DELETE FROM ";
+
+	if (stmt == NULL)
+	{
+		return false;
+	}
+
+	if (strncmp(stmt, insertKw, strlen(insertKw)) == 0)
+	{
+		tableStart = stmt + strlen(insertKw);
+	}
+	else if (strncmp(stmt, updateKw, strlen(updateKw)) == 0)
+	{
+		tableStart = stmt + strlen(updateKw);
+	}
+	else if (strncmp(stmt, deleteKw, strlen(deleteKw)) == 0)
+	{
+		tableStart = stmt + strlen(deleteKw);
+	}
+	else
+	{
+		return false;
+	}
+
+	const char *p = tableStart;
+
+	if (*p == '"')
+	{
+		p++;
+		const char *endQuote = strchr(p, '"');
+
+		if (endQuote == NULL)
+		{
+			return false;
+		}
+
+		size_t len = endQuote - p;
+
+		if (len >= nspnameSize)
+		{
+			len = nspnameSize - 1;
+		}
+
+		strlcpy(nspname, p, len + 1);
+		p = endQuote + 1;
+	}
+	else
+	{
+		const char *dot = strchr(p, '.');
+
+		if (dot == NULL)
+		{
+			return false;
+		}
+
+		size_t len = dot - p;
+
+		if (len >= nspnameSize)
+		{
+			len = nspnameSize - 1;
+		}
+
+		strlcpy(nspname, p, len + 1);
+		p = dot;
+	}
+
+	if (*p != '.')
+	{
+		return false;
+	}
+
+	p++;
+
+	if (*p == '"')
+	{
+		p++;
+		const char *endQuote = strchr(p, '"');
+
+		if (endQuote == NULL)
+		{
+			return false;
+		}
+
+		size_t len = endQuote - p;
+
+		if (len >= relnameSize)
+		{
+			len = relnameSize - 1;
+		}
+
+		strlcpy(relname, p, len + 1);
+	}
+	else
+	{
+		const char *end = p;
+
+		while (*end != '\0' && *end != ' ' && *end != '(' && *end != ';')
+		{
+			end++;
+		}
+
+		size_t len = end - p;
+
+		if (len >= relnameSize)
+		{
+			len = relnameSize - 1;
+		}
+
+		strlcpy(relname, p, len + 1);
+	}
+
+	return true;
+}
+
+
+/*
  * setupConnection sets up a connection to the target database.
  */
 static bool
@@ -3302,7 +3721,30 @@ setupReplicationOrigin(StreamApplyContext *context)
 			  nodeName,
 			  LSN_FORMAT_ARGS(context->previousLSN));
 
-	if (!pgsql_replication_origin_session_setup(applyPgConn, nodeName))
+	bool sessionOk =
+		pgsql_replication_origin_session_setup(applyPgConn, nodeName);
+
+	if (!sessionOk && pgsql_is_origin_in_use_error(applyPgConn))
+	{
+		/*
+		 * Another backend is still holding the replication origin session
+		 * (SQLSTATE 55006). Terminate that backend and retry once.
+		 */
+		log_warn("Replication origin \"%s\" is already held by another "
+				 "backend; terminating it and retrying session setup",
+				 nodeName);
+
+		if (pgsql_terminate_origin_holder(&context->controlPgConn,
+										  applyPgConn,
+										  nodeName))
+		{
+			pg_usleep(500 * 1000);
+			sessionOk =
+				pgsql_replication_origin_session_setup(applyPgConn, nodeName);
+		}
+	}
+
+	if (!sessionOk)
 	{
 		/* errors have already been logged */
 		return false;
@@ -3375,9 +3817,12 @@ stream_apply_init_context(StreamApplyContext *context,
  * query.
  */
 bool
-parseSQLAction(const char *query, LogicalMessageMetadata *metadata)
+parseSQLAction(const char *query,
+			   LogicalMessageMetadata *metadata,
+			   SourceFilters *filters)
 {
 	metadata->action = STREAM_ACTION_UNKNOWN;
+	metadata->filterOut = false;
 
 	if (strcmp(query, "") == 0)
 	{
@@ -3448,6 +3893,31 @@ parseSQLAction(const char *query, LogicalMessageMetadata *metadata)
 	if (strncmp(query, TRUNCATE, tLen) == 0)
 	{
 		metadata->action = STREAM_ACTION_TRUNCATE;
+
+		if (filters != NULL)
+		{
+			const char *p = query + tLen;
+			const char *onlyPrefix = "ONLY ";
+
+			if (strncmp(p, onlyPrefix, strlen(onlyPrefix)) == 0)
+			{
+				p += strlen(onlyPrefix);
+			}
+
+			char nspname[PG_NAMEDATALEN] = { 0 };
+			char relname[PG_NAMEDATALEN] = { 0 };
+			char dummyStmt[BUFSIZE] = { 0 };
+
+			sformat(dummyStmt, sizeof(dummyStmt), "UPDATE %s", p);
+
+			if (extractTableNameFromPrepare(dummyStmt,
+											nspname, sizeof(nspname),
+											relname, sizeof(relname)))
+			{
+				metadata->filterOut =
+					shouldFilterOutTable(nspname, relname, filters);
+			}
+		}
 	}
 	else if (strncmp(query, PREPARE, pLen) == 0)
 	{
@@ -3496,6 +3966,20 @@ parseSQLAction(const char *query, LogicalMessageMetadata *metadata)
 			/* skip ' AS ' and point to DELETE */
 			metadata->stmt = spc + 1 + 3;
 			metadata->action = STREAM_ACTION_DELETE;
+		}
+
+		if (metadata->stmt != NULL && filters != NULL)
+		{
+			char nspname[PG_NAMEDATALEN] = { 0 };
+			char relname[PG_NAMEDATALEN] = { 0 };
+
+			if (extractTableNameFromPrepare(metadata->stmt,
+											nspname, sizeof(nspname),
+											relname, sizeof(relname)))
+			{
+				metadata->filterOut =
+					shouldFilterOutTable(nspname, relname, filters);
+			}
 		}
 	}
 	else if (strncmp(query, EXECUTE, eLen) == 0)
@@ -4008,7 +4492,7 @@ stream_apply_stdin(StreamSpecs *specs, StreamApplyContext *context)
 
 		LogicalMessageMetadata metadata = { 0 };
 
-		if (!parseSQLAction(line, &metadata))
+		if (!parseSQLAction(line, &metadata, context->filters))
 		{
 			log_error("stream_apply_stdin: failed to parse line: %s", line);
 			return false;

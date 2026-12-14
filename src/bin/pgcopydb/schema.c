@@ -998,6 +998,11 @@ schema_list_sequences(PGSQL *pgsql,
 	{
 		ns_oids = "{}";   /* empty array → standalone sequences excluded */
 		ns_count = 0;
+
+		if (table_count == 0)
+		{
+			table_oids = "{}";
+		}
 	}
 	else
 	{
@@ -1269,6 +1274,39 @@ schema_list_pg_depend(PGSQL *pgsql,
 		}
 	}
 
+	/*
+	 * Extension filtering: fetch extension dependencies (deptype = 'e') when
+	 * exclude-extension or include-only-extension is configured.
+	 */
+	if (filters->excludeExtensionList.count > 0 ||
+		filters->includeOnlyExtensionList.count > 0)
+	{
+		const char *extDependSQL =
+			"  SELECT '' AS nspname, '' AS relname, "
+			"         d.refclassid, d.refobjid, d.classid, d.objid, "
+			"         d.deptype, i.type, i.identity "
+			"    FROM pg_catalog.pg_depend d "
+			"         CROSS JOIN pg_identify_object(d.classid, d.objid, d.objsubid) i "
+			"   WHERE d.deptype = 'e' "
+			"     AND d.refclassid = 'pg_extension'::regclass "
+			"     AND NOT (d.refclassid = d.classid AND d.refobjid = d.objid) "
+			"GROUP BY d.refclassid, d.refobjid, d.classid, d.objid, "
+			"         d.deptype, i.type, i.identity";
+
+		if (!pgsql_execute_with_params(pgsql, extDependSQL, 0, NULL, NULL,
+									   &context, &getDependArray))
+		{
+			log_error("Failed to list extension dependencies");
+			return false;
+		}
+
+		if (!context.parsedOk)
+		{
+			log_error("Failed to parse extension dependencies");
+			return false;
+		}
+	}
+
 	char *table_oids = NULL;
 	int table_count = 0;
 
@@ -1278,35 +1316,333 @@ schema_list_pg_depend(PGSQL *pgsql,
 		return false;
 	}
 
-	if (table_count == 0)
+	if (table_count > 0)
 	{
-		/* nothing to do when no filtered-out tables */
-		return true;
+		const char *sql = NULL;
+
+		if (!pgcopydb_sql_list_source_depend(&sql))
+		{
+			return false;
+		}
+
+		int paramCount = 1;
+		Oid paramTypes[1] = { TEXTOID };
+		const char *paramValues[1] = { table_oids };
+
+		if (!pgsql_execute_with_params(pgsql, sql,
+									   paramCount, paramTypes, paramValues,
+									   &context, &getDependArray))
+		{
+			log_error("Failed to list table dependencies");
+			return false;
+		}
+
+		if (!context.parsedOk)
+		{
+			log_error("Failed to list table dependencies");
+			return false;
+		}
 	}
 
-	const char *sql = NULL;
-
-	if (!pgcopydb_sql_list_source_depend(&sql))
+	/*
+	 * Cross-schema dependency filtering: detect objects in non-excluded
+	 * schemas that reference objects in excluded schemas.
+	 */
+	if (filters->type == SOURCE_FILTER_TYPE_LIST_EXCL &&
+		(filters->excludeSchemaList.count > 0 ||
+		 filters->excludeSchemaPatternList.count > 0))
 	{
-		return false;
+		char *excl_schema_exact = NULL;
+		char *excl_schema_re = NULL;
+
+		if (!catalog_filter_schema_array(catalog, "excl_schema", false,
+										 &excl_schema_exact) ||
+			!catalog_filter_schema_array(catalog, "excl_schema", true,
+										 &excl_schema_re))
+		{
+			log_error("Failed to build excluded schema arrays for cross-schema deps");
+			return false;
+		}
+
+		Oid schemaParamTypes[2] = { TEXTOID, TEXTOID };
+		const char *schemaParamValues[2] = { excl_schema_exact, excl_schema_re };
+
+		/* Query 1: FK constraints referencing tables in excluded schemas */
+		const char *fk_depend_sql =
+			"WITH excl AS (SELECT $1::text[] AS exact, $2::text[] AS re) "
+			"SELECT cn.nspname, cl.relname, "
+			"       'pg_class'::regclass::oid AS refclassid, "
+			"       confrelid AS refobjid, "
+			"       'pg_constraint'::regclass::oid AS classid, "
+			"       con.oid AS objid, "
+			"       'n' AS deptype, "
+			"       'constraint' AS type, "
+			"       cn.nspname || '.' || cl.relname || '.' || con.conname AS identity "
+			"  FROM pg_catalog.pg_constraint con "
+			"  JOIN pg_catalog.pg_class cl ON con.conrelid = cl.oid "
+			"  JOIN pg_catalog.pg_namespace cn ON cl.relnamespace = cn.oid "
+			"  JOIN pg_catalog.pg_class rcl ON con.confrelid = rcl.oid "
+			"  JOIN pg_catalog.pg_namespace rn ON rcl.relnamespace = rn.oid "
+			"  CROSS JOIN excl e "
+			" WHERE con.contype = 'f' "
+			"   AND cn.nspname !~ '^pg_' "
+			"   AND cn.nspname <> 'information_schema' "
+			"   AND (rn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND rn.nspname ~ ANY(e.re))) "
+			"   AND NOT (cn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND cn.nspname ~ ANY(e.re)))";
+
+		SourceDependArrayContext fkContext = { { 0 }, catalog, false };
+
+		if (!pgsql_execute_with_params(pgsql, fk_depend_sql,
+									   2, schemaParamTypes, schemaParamValues,
+									   &fkContext, &getDependArray))
+		{
+			log_error("Failed to list FK cross-schema dependencies");
+			return false;
+		}
+
+		if (!fkContext.parsedOk)
+		{
+			log_error("Failed to parse FK cross-schema dependencies");
+			return false;
+		}
+
+		/* Query 2: Views depending on objects in excluded schemas */
+		const char *view_depend_sql =
+			"WITH excl AS (SELECT $1::text[] AS exact, $2::text[] AS re) "
+			"SELECT vn.nspname, vc.relname, "
+			"       d.refclassid, d.refobjid, "
+			"       'pg_class'::regclass::oid AS classid, "
+			"       vc.oid AS objid, "
+			"       d.deptype, "
+			"       'view' AS type, "
+			"       vn.nspname || '.' || vc.relname AS identity "
+			"  FROM pg_catalog.pg_depend d "
+			"  JOIN pg_catalog.pg_rewrite rw "
+			"    ON d.classid = 'pg_rewrite'::regclass AND d.objid = rw.oid "
+			"  JOIN pg_catalog.pg_class vc ON rw.ev_class = vc.oid "
+			"  JOIN pg_catalog.pg_namespace vn ON vc.relnamespace = vn.oid "
+			"  JOIN pg_catalog.pg_class rc "
+			"    ON d.refclassid = 'pg_class'::regclass AND d.refobjid = rc.oid "
+			"  JOIN pg_catalog.pg_namespace rn ON rc.relnamespace = rn.oid "
+			"  CROSS JOIN excl e "
+			" WHERE vc.relkind IN ('v', 'm') "
+			"   AND vn.nspname !~ '^pg_' "
+			"   AND vn.nspname <> 'information_schema' "
+			"   AND (rn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND rn.nspname ~ ANY(e.re))) "
+			"   AND NOT (vn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND vn.nspname ~ ANY(e.re))) "
+			" GROUP BY vn.nspname, vc.relname, d.refclassid, d.refobjid, vc.oid, d.deptype";
+
+		SourceDependArrayContext viewContext = { { 0 }, catalog, false };
+
+		if (!pgsql_execute_with_params(pgsql, view_depend_sql,
+									   2, schemaParamTypes, schemaParamValues,
+									   &viewContext, &getDependArray))
+		{
+			log_error("Failed to list view cross-schema dependencies");
+			return false;
+		}
+
+		if (!viewContext.parsedOk)
+		{
+			log_error("Failed to parse view cross-schema dependencies");
+			return false;
+		}
+
+		/* Query 3: RLS policies depending on excluded schemas */
+		const char *policy_depend_sql =
+			"WITH excl AS (SELECT $1::text[] AS exact, $2::text[] AS re) "
+			"SELECT DISTINCT pn.nspname, pc.relname, "
+			"       d.refclassid, d.refobjid, "
+			"       'pg_policy'::regclass::oid AS classid, "
+			"       pol.oid AS objid, "
+			"       d.deptype, "
+			"       'policy' AS type, "
+			"       pn.nspname || '.' || pc.relname || '.' || pol.polname AS identity "
+			"  FROM pg_catalog.pg_policy pol "
+			"  JOIN pg_catalog.pg_class pc ON pol.polrelid = pc.oid "
+			"  JOIN pg_catalog.pg_namespace pn ON pc.relnamespace = pn.oid "
+			"  JOIN pg_catalog.pg_depend d "
+			"    ON d.classid = 'pg_policy'::regclass AND d.objid = pol.oid "
+			"  CROSS JOIN excl e "
+			" WHERE pn.nspname !~ '^pg_' "
+			"   AND pn.nspname <> 'information_schema' "
+			"   AND NOT (pn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND pn.nspname ~ ANY(e.re))) "
+			"   AND ("
+			"     (d.refclassid = 'pg_proc'::regclass AND EXISTS ("
+			"       SELECT 1 FROM pg_catalog.pg_proc rp "
+			"       JOIN pg_catalog.pg_namespace rn ON rp.pronamespace = rn.oid "
+			"       WHERE rp.oid = d.refobjid "
+			"         AND (rn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND rn.nspname ~ ANY(e.re))))) "
+			"     OR "
+			"     (d.refclassid = 'pg_class'::regclass AND EXISTS ("
+			"       SELECT 1 FROM pg_catalog.pg_class rc "
+			"       JOIN pg_catalog.pg_namespace rn ON rc.relnamespace = rn.oid "
+			"       WHERE rc.oid = d.refobjid "
+			"         AND (rn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND rn.nspname ~ ANY(e.re))))) "
+			"   )";
+
+		SourceDependArrayContext polContext = { { 0 }, catalog, false };
+
+		if (!pgsql_execute_with_params(pgsql, policy_depend_sql,
+									   2, schemaParamTypes, schemaParamValues,
+									   &polContext, &getDependArray))
+		{
+			log_error("Failed to list policy cross-schema dependencies");
+			return false;
+		}
+
+		if (!polContext.parsedOk)
+		{
+			log_error("Failed to parse policy cross-schema dependencies");
+			return false;
+		}
+
+		/* Query 5: Functions depending on excluded schemas */
+		const char *func_depend_sql =
+			"WITH excl AS (SELECT $1::text[] AS exact, $2::text[] AS re) "
+			"SELECT fn.nspname, '' AS relname, "
+			"       d.refclassid, d.refobjid, "
+			"       'pg_proc'::regclass::oid AS classid, "
+			"       p.oid AS objid, "
+			"       d.deptype, "
+			"       'function' AS type, "
+			"       fn.nspname || '.' || p.proname AS identity "
+			"  FROM pg_catalog.pg_proc p "
+			"  JOIN pg_catalog.pg_namespace fn ON p.pronamespace = fn.oid "
+			"  JOIN pg_catalog.pg_depend d "
+			"    ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid "
+			"  CROSS JOIN excl e "
+			" WHERE fn.nspname !~ '^pg_' "
+			"   AND fn.nspname <> 'information_schema' "
+			"   AND NOT (fn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND fn.nspname ~ ANY(e.re))) "
+			"   AND NOT EXISTS ("
+			"       SELECT 1 FROM pg_depend ed "
+			"        WHERE ed.objid = p.oid AND ed.deptype = 'e') "
+			"   AND ("
+			"     (d.refclassid = 'pg_proc'::regclass AND EXISTS ("
+			"       SELECT 1 FROM pg_catalog.pg_proc rp "
+			"       JOIN pg_catalog.pg_namespace rn ON rp.pronamespace = rn.oid "
+			"       WHERE rp.oid = d.refobjid "
+			"         AND (rn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND rn.nspname ~ ANY(e.re))))) "
+			"     OR "
+			"     (d.refclassid = 'pg_class'::regclass AND EXISTS ("
+			"       SELECT 1 FROM pg_catalog.pg_class rc "
+			"       JOIN pg_catalog.pg_namespace rn ON rc.relnamespace = rn.oid "
+			"       WHERE rc.oid = d.refobjid "
+			"         AND (rn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND rn.nspname ~ ANY(e.re))))) "
+			"     OR "
+			"     (d.refclassid = 'pg_namespace'::regclass AND EXISTS ("
+			"       SELECT 1 FROM pg_catalog.pg_namespace rn "
+			"       WHERE rn.oid = d.refobjid "
+			"         AND (rn.nspname = ANY(e.exact) OR (e.re IS NOT NULL AND rn.nspname ~ ANY(e.re))))) "
+			"   ) "
+			" GROUP BY fn.nspname, p.oid, p.proname, d.refclassid, d.refobjid, d.deptype";
+
+		SourceDependArrayContext funcContext = { { 0 }, catalog, false };
+
+		if (!pgsql_execute_with_params(pgsql, func_depend_sql,
+									   2, schemaParamTypes, schemaParamValues,
+									   &funcContext, &getDependArray))
+		{
+			log_error("Failed to list function cross-schema dependencies");
+			return false;
+		}
+
+		if (!funcContext.parsedOk)
+		{
+			log_error("Failed to parse function cross-schema dependencies");
+			return false;
+		}
 	}
 
-	int paramCount = 1;
-	Oid paramTypes[1] = { TEXTOID };
-	const char *paramValues[1] = { table_oids };
-
-	if (!pgsql_execute_with_params(pgsql, sql,
-								   paramCount, paramTypes, paramValues,
-								   &context, &getDependArray))
+	/* Query 4: Event trigger backing functions */
+	if (filters->excludeEventTriggerList.count > 0)
 	{
-		log_error("Failed to list table dependencies");
-		return false;
-	}
+		PQExpBuffer buf = createPQExpBuffer();
 
-	if (!context.parsedOk)
-	{
-		log_error("Failed to list table dependencies");
-		return false;
+		appendPQExpBufferStr(buf,
+							 "SELECT pn.nspname, '' AS relname, "
+							 "       'pg_event_trigger'::regclass::oid AS refclassid, "
+							 "       evt.oid AS refobjid, "
+							 "       'pg_proc'::regclass::oid AS classid, "
+							 "       p.oid AS objid, "
+							 "       'n' AS deptype, "
+							 "       'function' AS type, "
+							 "       pn.nspname || '.' || p.proname AS identity "
+							 "  FROM pg_catalog.pg_event_trigger evt "
+							 "  JOIN pg_catalog.pg_proc p ON evt.evtfoid = p.oid "
+							 "  JOIN pg_catalog.pg_namespace pn ON p.pronamespace = pn.oid "
+							 " WHERE evt.evtname IN (");
+
+		for (int i = 0; i < filters->excludeEventTriggerList.count; i++)
+		{
+			if (i > 0)
+			{
+				appendPQExpBufferStr(buf, ", ");
+			}
+
+			char *name = filters->excludeEventTriggerList.array[i].evtname;
+			char *escaped = PQescapeLiteral(pgsql->connection, name, strlen(name));
+
+			if (escaped == NULL)
+			{
+				log_error("Failed to escape event trigger name: %s",
+						  PQerrorMessage(pgsql->connection));
+				destroyPQExpBuffer(buf);
+				return false;
+			}
+
+			appendPQExpBufferStr(buf, escaped);
+			PQfreemem(escaped);
+		}
+
+		appendPQExpBufferStr(buf,
+							 ") AND NOT EXISTS ("
+							 "   SELECT 1 FROM pg_catalog.pg_event_trigger other "
+							 "    WHERE other.evtfoid = p.oid "
+							 "      AND other.evtname NOT IN (");
+
+		for (int i = 0; i < filters->excludeEventTriggerList.count; i++)
+		{
+			if (i > 0)
+			{
+				appendPQExpBufferStr(buf, ", ");
+			}
+
+			char *name2 = filters->excludeEventTriggerList.array[i].evtname;
+			char *escaped2 = PQescapeLiteral(pgsql->connection, name2, strlen(name2));
+
+			if (escaped2 == NULL)
+			{
+				log_error("Failed to escape event trigger name: %s",
+						  PQerrorMessage(pgsql->connection));
+				destroyPQExpBuffer(buf);
+				return false;
+			}
+
+			appendPQExpBufferStr(buf, escaped2);
+			PQfreemem(escaped2);
+		}
+
+		appendPQExpBufferStr(buf, "))");
+
+		SourceDependArrayContext evtContext = { { 0 }, catalog, false };
+
+		if (!pgsql_execute_with_params(pgsql, buf->data, 0, NULL, NULL,
+									   &evtContext, &getDependArray))
+		{
+			log_error("Failed to list event trigger function dependencies");
+			destroyPQExpBuffer(buf);
+			return false;
+		}
+
+		destroyPQExpBuffer(buf);
+
+		if (!evtContext.parsedOk)
+		{
+			log_error("Failed to parse event trigger function dependencies");
+			return false;
+		}
 	}
 
 	return true;
@@ -1372,47 +1708,28 @@ schema_list_partitions(PGSQL *pgsql,
 		max = table->relpages;
 
 		/*
-		 * Get the block size from the origin in the first attempt
-		 * and then memoize it.
+		 * Base the CTID part count on total on-disk size (heap + TOAST) so
+		 * TOAST-dominant tables split into parallel CTID ranges too.
 		 */
-		static int blockSize = 0;
-		bool isBlockSizeCached = blockSize != 0;
-		if (!isBlockSizeCached && !pgsql_get_block_size(pgsql, &blockSize))
-		{
-			/* errors have already been logged */
-			return false;
-		}
-		uint64_t pagesPerPart = ceil((double) partSize / blockSize);
-
-		partsCount = ceil((double) table->relpages / (double) pagesPerPart);
+		partsCount = ceil((double) table->bytes / (double) partSize);
 
 		if (splitMaxParts > 0 && partsCount > splitMaxParts)
 		{
 			partsCount = splitMaxParts;
 		}
 
-		partsSize = ceil((double) table->relpages / partsCount);
-	}
+		/* cannot create more CTID page-ranges than there are heap pages */
+		if (table->relpages > 0 && partsCount > table->relpages)
+		{
+			partsCount = table->relpages;
+		}
+		else if (table->relpages == 0)
+		{
+			partsCount = 1;
+		}
 
-	/*
-	 * Below code block calculates the number of parts needed and assigns the
-	 * minimum and maximum values for each part. It also logs information about
-	 * each partition and adds the table part to the catalog if provided.
-	 *
-	 * Example:
-	 * int64_t tableSize (table->bytes) = 100;
-	 * int64_t partSize = 10;
-	 * int64_t min = 1;
-	 * int64_t max = 100;
-	 * int64_t result = partitionTable(&table, partSize, min, max, &catalog);
-	 *
-	 * Output:
-	 *  Partition table#1: 1 - 10 (10)
-	 *  Partition table#2: 11 - 20 (10)
-	 *  Partition table#3: 21 - 30 (10)
-	 *  ...
-	 *  Partition table#10: 91 - 100 (10)
-	 */
+		partsSize = ceil((double) table->relpages / (double) partsCount);
+	}
 	else
 	{
 		/* add a partition for IS NULL (first) */
@@ -1423,7 +1740,9 @@ schema_list_partitions(PGSQL *pgsql,
 			partsCount = splitMaxParts;
 		}
 
-		partsSize = ceil((double) (max - min + 1) / partsCount);
+		int64_t rangeCount = partsCount > 1 ? partsCount - 1 : 1;
+
+		partsSize = ceil((double) (max - min + 1) / rangeCount);
 	}
 
 	/*
@@ -4037,4 +4356,558 @@ getTableChecksum(void *ctx, PGresult *result)
 	strlcpy(sum->checksum, value, CHECKSUMLEN);
 
 	context->parsedOk = errors == 0;
+}
+
+
+/*
+ * Context for FK constraint query result parsing
+ */
+typedef struct SourceFKConstraintContext
+{
+	DatabaseCatalog *catalog;
+	bool parsedOk;
+} SourceFKConstraintContext;
+
+static void getFKConstraintArray(void *ctx, PGresult *result);
+
+
+/*
+ * schema_list_fk_constraints grabs the list of foreign key constraints from
+ * the given source Postgres instance and stores them in the catalog.
+ */
+bool
+schema_list_fk_constraints(PGSQL *pgsql,
+						   SourceFilters *filters,
+						   DatabaseCatalog *catalog,
+						   bool deferValidateFKs)
+{
+	SourceFKConstraintContext context = { catalog, false };
+
+	log_trace("schema_list_fk_constraints");
+
+	if (pgsql->pgversion_num == 0 && !pgsql_server_version(pgsql))
+	{
+		return false;
+	}
+
+	if (filters->type != SOURCE_FILTER_TYPE_NONE &&
+		!catalog_populate_filters(catalog, filters))
+	{
+		log_error("Failed to populate filter tables for FK constraints");
+		return false;
+	}
+
+	PQExpBuffer buf = createPQExpBuffer();
+
+	if (buf == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	const char *parentFilter =
+		(pgsql->pgversion_num >= 110000 && !deferValidateFKs)
+		? " AND c.conparentid = 0 "
+		: "";
+
+	if (filters->type == SOURCE_FILTER_TYPE_INCL)
+	{
+		char *ee_nsp = NULL, *ee_rel = NULL;
+		char *er_nsp = NULL, *er_rel = NULL;
+		char *re_nsp = NULL, *re_rel = NULL;
+		char *rr_nsp = NULL, *rr_rel = NULL;
+
+		if (!catalog_filter_table_arrays(catalog, "incl_table",
+										 &ee_nsp, &ee_rel,
+										 &er_nsp, &er_rel,
+										 &re_nsp, &re_rel,
+										 &rr_nsp, &rr_rel))
+		{
+			log_error("Failed to build include-only-table arrays for FK query");
+			destroyPQExpBuffer(buf);
+			return false;
+		}
+
+		appendPQExpBuffer(
+			buf,
+			"WITH filters AS ("
+			"  SELECT $1::text[] AS ee_nsp, $2::text[] AS ee_rel,"
+			"         $3::text[] AS er_nsp, $4::text[] AS er_rel,"
+			"         $5::text[] AS re_nsp, $6::text[] AS re_rel,"
+			"         $7::text[] AS rr_nsp, $8::text[] AS rr_rel"
+			") "
+			"SELECT c.oid, format('%%I', c.conname), n.nspname, r.relname, "
+			"       format('%%I.%%I', n.nspname, r.relname), "
+			"       pg_get_constraintdef(c.oid), "
+			"       c.condeferrable, c.condeferred, c.convalidated "
+			"  FROM pg_constraint c "
+			"  JOIN pg_class r ON c.conrelid = r.oid "
+			"  JOIN pg_namespace n ON r.relnamespace = n.oid "
+			"  JOIN pg_class ref ON c.confrelid = ref.oid "
+			"  JOIN pg_namespace rn ON ref.relnamespace = rn.oid "
+			"  CROSS JOIN filters f "
+			" WHERE c.contype = 'f'%s"
+			"   AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' "
+			"   AND rn.nspname !~ '^pg_' AND rn.nspname <> 'information_schema' "
+			"   AND ("
+			"     EXISTS (SELECT 1 FROM unnest(f.ee_nsp, f.ee_rel) AS t(nsp, rel) WHERE n.nspname = t.nsp AND r.relname = t.rel) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.er_nsp, f.er_rel) AS t(nsp, rel_re) WHERE n.nspname = t.nsp AND r.relname ~ t.rel_re) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.re_nsp, f.re_rel) AS t(nsp_re, rel) WHERE n.nspname ~ t.nsp_re AND r.relname = t.rel) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.rr_nsp, f.rr_rel) AS t(nsp_re, rel_re) WHERE n.nspname ~ t.nsp_re AND r.relname ~ t.rel_re)"
+			"   ) "
+			"   AND ("
+			"     EXISTS (SELECT 1 FROM unnest(f.ee_nsp, f.ee_rel) AS t(nsp, rel) WHERE rn.nspname = t.nsp AND ref.relname = t.rel) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.er_nsp, f.er_rel) AS t(nsp, rel_re) WHERE rn.nspname = t.nsp AND ref.relname ~ t.rel_re) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.re_nsp, f.re_rel) AS t(nsp_re, rel) WHERE rn.nspname ~ t.nsp_re AND ref.relname = t.rel) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.rr_nsp, f.rr_rel) AS t(nsp_re, rel_re) WHERE rn.nspname ~ t.nsp_re AND ref.relname ~ t.rel_re)"
+			"   ) "
+			" ORDER BY n.nspname, r.relname, c.conname",
+			parentFilter);
+
+		Oid paramTypes[8] = {
+			TEXTOID, TEXTOID, TEXTOID, TEXTOID,
+			TEXTOID, TEXTOID, TEXTOID, TEXTOID
+		};
+		const char *paramValues[8] = {
+			ee_nsp, ee_rel, er_nsp, er_rel,
+			re_nsp, re_rel, rr_nsp, rr_rel
+		};
+
+		bool ok = !PQExpBufferBroken(buf) &&
+				  pgsql_execute_with_params(pgsql, buf->data,
+											8, paramTypes, paramValues,
+											&context, &getFKConstraintArray);
+
+		destroyPQExpBuffer(buf);
+
+		if (!ok || !context.parsedOk)
+		{
+			log_error("Failed to list FK constraints");
+			return false;
+		}
+	}
+	else if (filters->type == SOURCE_FILTER_TYPE_EXCL)
+	{
+		char *incl_exact = NULL, *incl_re = NULL;
+		char *excl_exact = NULL, *excl_re = NULL;
+		char *ee_nsp = NULL, *ee_rel = NULL;
+		char *er_nsp = NULL, *er_rel = NULL;
+		char *re_nsp = NULL, *re_rel = NULL;
+		char *rr_nsp = NULL, *rr_rel = NULL;
+
+		if (!catalog_filter_schema_array(catalog, "incl_schema", false, &incl_exact) ||
+			!catalog_filter_schema_array(catalog, "incl_schema", true, &incl_re) ||
+			!catalog_filter_schema_array(catalog, "excl_schema", false, &excl_exact) ||
+			!catalog_filter_schema_array(catalog, "excl_schema", true, &excl_re) ||
+			!catalog_filter_table_arrays(catalog, "excl_table",
+										 &ee_nsp, &ee_rel,
+										 &er_nsp, &er_rel,
+										 &re_nsp, &re_rel,
+										 &rr_nsp, &rr_rel))
+		{
+			log_error("Failed to build exclusion arrays for FK query");
+			destroyPQExpBuffer(buf);
+			return false;
+		}
+
+		appendPQExpBuffer(
+			buf,
+			"WITH filters AS ("
+			"  SELECT $1::text[] AS incl_exact, $2::text[] AS incl_re,"
+			"         $3::text[] AS excl_exact, $4::text[] AS excl_re,"
+			"         $5::text[] AS ee_nsp, $6::text[] AS ee_rel,"
+			"         $7::text[] AS er_nsp, $8::text[] AS er_rel,"
+			"         $9::text[] AS re_nsp, $10::text[] AS re_rel,"
+			"         $11::text[] AS rr_nsp, $12::text[] AS rr_rel"
+			") "
+			"SELECT c.oid, format('%%I', c.conname), n.nspname, r.relname, "
+			"       format('%%I.%%I', n.nspname, r.relname), "
+			"       pg_get_constraintdef(c.oid), "
+			"       c.condeferrable, c.condeferred, c.convalidated "
+			"  FROM pg_constraint c "
+			"  JOIN pg_class r ON c.conrelid = r.oid "
+			"  JOIN pg_namespace n ON r.relnamespace = n.oid "
+			"  JOIN pg_class ref ON c.confrelid = ref.oid "
+			"  JOIN pg_namespace rn ON ref.relnamespace = rn.oid "
+			"  CROSS JOIN filters f "
+			" WHERE c.contype = 'f'%s"
+			"   AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' "
+			"   AND rn.nspname !~ '^pg_' AND rn.nspname <> 'information_schema' "
+			"   AND ((f.incl_exact IS NULL AND f.incl_re IS NULL) "
+			"        OR n.nspname = ANY(f.incl_exact) "
+			"        OR (f.incl_re IS NOT NULL AND n.nspname ~ ANY(f.incl_re))) "
+			"   AND ((f.incl_exact IS NULL AND f.incl_re IS NULL) "
+			"        OR rn.nspname = ANY(f.incl_exact) "
+			"        OR (f.incl_re IS NOT NULL AND rn.nspname ~ ANY(f.incl_re))) "
+			"   AND NOT (n.nspname = ANY(f.excl_exact) "
+			"            OR (f.excl_re IS NOT NULL AND n.nspname ~ ANY(f.excl_re))) "
+			"   AND NOT (rn.nspname = ANY(f.excl_exact) "
+			"            OR (f.excl_re IS NOT NULL AND rn.nspname ~ ANY(f.excl_re))) "
+			"   AND NOT ("
+			"     EXISTS (SELECT 1 FROM unnest(f.ee_nsp, f.ee_rel) AS t(nsp, rel) WHERE n.nspname = t.nsp AND r.relname = t.rel) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.er_nsp, f.er_rel) AS t(nsp, rel_re) WHERE n.nspname = t.nsp AND r.relname ~ t.rel_re) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.re_nsp, f.re_rel) AS t(nsp_re, rel) WHERE n.nspname ~ t.nsp_re AND r.relname = t.rel) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.rr_nsp, f.rr_rel) AS t(nsp_re, rel_re) WHERE n.nspname ~ t.nsp_re AND r.relname ~ t.rel_re)"
+			"   ) "
+			"   AND NOT ("
+			"     EXISTS (SELECT 1 FROM unnest(f.ee_nsp, f.ee_rel) AS t(nsp, rel) WHERE rn.nspname = t.nsp AND ref.relname = t.rel) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.er_nsp, f.er_rel) AS t(nsp, rel_re) WHERE rn.nspname = t.nsp AND ref.relname ~ t.rel_re) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.re_nsp, f.re_rel) AS t(nsp_re, rel) WHERE rn.nspname ~ t.nsp_re AND ref.relname = t.rel) "
+			"     OR EXISTS (SELECT 1 FROM unnest(f.rr_nsp, f.rr_rel) AS t(nsp_re, rel_re) WHERE rn.nspname ~ t.nsp_re AND ref.relname ~ t.rel_re)"
+			"   ) "
+			" ORDER BY n.nspname, r.relname, c.conname",
+			parentFilter);
+
+		Oid paramTypes[12] = {
+			TEXTOID, TEXTOID, TEXTOID, TEXTOID,
+			TEXTOID, TEXTOID, TEXTOID, TEXTOID,
+			TEXTOID, TEXTOID, TEXTOID, TEXTOID
+		};
+		const char *paramValues[12] = {
+			incl_exact, incl_re, excl_exact, excl_re,
+			ee_nsp, ee_rel, er_nsp, er_rel,
+			re_nsp, re_rel, rr_nsp, rr_rel
+		};
+
+		bool ok = !PQExpBufferBroken(buf) &&
+				  pgsql_execute_with_params(pgsql, buf->data,
+											12, paramTypes, paramValues,
+											&context, &getFKConstraintArray);
+
+		destroyPQExpBuffer(buf);
+
+		if (!ok || !context.parsedOk)
+		{
+			log_error("Failed to list FK constraints");
+			return false;
+		}
+	}
+	else
+	{
+		appendPQExpBuffer(
+			buf,
+			"SELECT c.oid, format('%%I', c.conname), n.nspname, r.relname, "
+			"       format('%%I.%%I', n.nspname, r.relname), "
+			"       pg_get_constraintdef(c.oid), "
+			"       c.condeferrable, c.condeferred, c.convalidated "
+			"  FROM pg_constraint c "
+			"  JOIN pg_class r ON c.conrelid = r.oid "
+			"  JOIN pg_namespace n ON r.relnamespace = n.oid "
+			"  JOIN pg_class ref ON c.confrelid = ref.oid "
+			"  JOIN pg_namespace rn ON ref.relnamespace = rn.oid "
+			" WHERE c.contype = 'f'%s"
+			"   AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' "
+			"   AND rn.nspname !~ '^pg_' AND rn.nspname <> 'information_schema' "
+			" ORDER BY n.nspname, r.relname, c.conname",
+			parentFilter);
+
+		bool ok = !PQExpBufferBroken(buf) &&
+				  pgsql_execute_with_params(pgsql, buf->data, 0, NULL, NULL,
+											&context, &getFKConstraintArray);
+
+		destroyPQExpBuffer(buf);
+
+		if (!ok || !context.parsedOk)
+		{
+			log_error("Failed to list FK constraints");
+			return false;
+		}
+	}
+
+	return true;
+}
+
+
+/*
+ * getFKConstraintArray loops over the SQL result for FK constraints and
+ * adds each one to the catalog.
+ */
+static void
+getFKConstraintArray(void *ctx, PGresult *result)
+{
+	SourceFKConstraintContext *context = (SourceFKConstraintContext *) ctx;
+	int nTuples = PQntuples(result);
+
+	log_debug("schema_list_fk_constraints: %d FK constraints", nTuples);
+
+	context->parsedOk = true;
+
+	for (int rowNumber = 0; rowNumber < nTuples; rowNumber++)
+	{
+		SourceFKConstraint fk = { 0 };
+		char *value = NULL;
+
+		value = PQgetvalue(result, rowNumber, 0);
+
+		if (!stringToUInt32(value, &(fk.oid)))
+		{
+			log_error("Invalid OID \"%s\"", value);
+			context->parsedOk = false;
+			return;
+		}
+
+		value = PQgetvalue(result, rowNumber, 1);
+		strlcpy(fk.conname, value, sizeof(fk.conname));
+
+		value = PQgetvalue(result, rowNumber, 2);
+		strlcpy(fk.nspname, value, sizeof(fk.nspname));
+
+		value = PQgetvalue(result, rowNumber, 3);
+		strlcpy(fk.relname, value, sizeof(fk.relname));
+
+		value = PQgetvalue(result, rowNumber, 4);
+		strlcpy(fk.tableQname, value, sizeof(fk.tableQname));
+
+		value = PQgetvalue(result, rowNumber, 5);
+
+		if (value != NULL && !PQgetisnull(result, rowNumber, 5))
+		{
+			fk.constraintDef = strdup(value);
+
+			if (fk.constraintDef == NULL)
+			{
+				log_error(ALLOCATION_FAILED_ERROR);
+				context->parsedOk = false;
+				return;
+			}
+		}
+
+		value = PQgetvalue(result, rowNumber, 6);
+		fk.condeferrable = (*value == 't');
+
+		value = PQgetvalue(result, rowNumber, 7);
+		fk.condeferred = (*value == 't');
+
+		value = PQgetvalue(result, rowNumber, 8);
+		fk.convalidated = (*value == 't');
+
+		if (!catalog_add_s_fk_constraint(context->catalog, &fk))
+		{
+			log_error("Failed to add FK constraint \"%s\" to catalog",
+					  fk.conname);
+			free(fk.constraintDef);
+			context->parsedOk = false;
+			return;
+		}
+
+		free(fk.constraintDef);
+	}
+}
+
+
+/*
+ * Context for view listing callback
+ */
+typedef struct SourceViewContext
+{
+	DatabaseCatalog *catalog;
+	bool parsedOk;
+} SourceViewContext;
+
+static void getViewArray(void *ctx, PGresult *result);
+
+
+/*
+ * schema_list_views grabs the list of views from the given source
+ * Postgres instance and stores them in the catalog.
+ */
+bool
+schema_list_views(PGSQL *pgsql,
+				  SourceFilters *filters,
+				  DatabaseCatalog *catalog)
+{
+	SourceViewContext context = { catalog, false };
+
+	log_trace("schema_list_views");
+
+	char *sql =
+		"SELECT c.oid, "
+		"       n.nspname, "
+		"       c.relname, "
+		"       n.nspname || '.' || c.relname as qname, "
+		"       'VIEW ' || n.nspname || '.' || c.relname as restore_list_name "
+		"  FROM pg_class c "
+		"  JOIN pg_namespace n ON n.oid = c.relnamespace "
+		" WHERE c.relkind = 'v' "
+		"   AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+		" ORDER BY n.nspname, c.relname";
+
+	if (!pgsql_execute_with_params(pgsql, sql, 0, NULL, NULL,
+								   &context, &getViewArray))
+	{
+		log_error("Failed to list views");
+		return false;
+	}
+
+	if (!context.parsedOk)
+	{
+		log_error("Failed to list views");
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * getViewArray loops over the SQL result for the list of views and adds each
+ * one to the catalog.
+ */
+static void
+getViewArray(void *ctx, PGresult *result)
+{
+	SourceViewContext *context = (SourceViewContext *) ctx;
+	int nTuples = PQntuples(result);
+
+	log_debug("schema_list_views: %d views", nTuples);
+
+	for (int rowNumber = 0; rowNumber < nTuples; rowNumber++)
+	{
+		SourceView view = { 0 };
+		char *value = PQgetvalue(result, rowNumber, 0);
+
+		if (!stringToUInt32(value, &(view.oid)))
+		{
+			log_error("Invalid OID \"%s\"", value);
+			context->parsedOk = false;
+			return;
+		}
+
+		value = PQgetvalue(result, rowNumber, 1);
+		strlcpy(view.nspname, value, sizeof(view.nspname));
+
+		value = PQgetvalue(result, rowNumber, 2);
+		strlcpy(view.relname, value, sizeof(view.relname));
+
+		value = PQgetvalue(result, rowNumber, 3);
+		strlcpy(view.qname, value, sizeof(view.qname));
+
+		value = PQgetvalue(result, rowNumber, 4);
+		strlcpy(view.restoreListName, value, sizeof(view.restoreListName));
+
+		if (!catalog_add_s_view(context->catalog, &view))
+		{
+			log_error("Failed to add view \"%s\" to catalog", view.qname);
+			context->parsedOk = false;
+			return;
+		}
+	}
+
+	context->parsedOk = true;
+}
+
+
+/*
+ * Context for trigger listing callback
+ */
+typedef struct SourceTriggerContext
+{
+	DatabaseCatalog *catalog;
+	bool parsedOk;
+} SourceTriggerContext;
+
+static void getTriggerArray(void *ctx, PGresult *result);
+
+
+/*
+ * schema_list_triggers grabs the list of triggers from the given source
+ * Postgres instance and stores them in the catalog.
+ */
+bool
+schema_list_triggers(PGSQL *pgsql,
+					 SourceFilters *filters,
+					 DatabaseCatalog *catalog)
+{
+	SourceTriggerContext context = { catalog, false };
+
+	log_trace("schema_list_triggers");
+
+	char *sql =
+		"SELECT t.oid, "
+		"       t.tgname, "
+		"       n.nspname, "
+		"       c.relname, "
+		"       c.oid as tableoid, "
+		"       'TRIGGER ' || t.tgname || ' ON ' || n.nspname || '.' || c.relname as restore_list_name "
+		"  FROM pg_trigger t "
+		"  JOIN pg_class c ON c.oid = t.tgrelid "
+		"  JOIN pg_namespace n ON n.oid = c.relnamespace "
+		" WHERE NOT t.tgisinternal "
+		"   AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+		" ORDER BY c.oid, t.tgname";
+
+	if (!pgsql_execute_with_params(pgsql, sql, 0, NULL, NULL,
+								   &context, &getTriggerArray))
+	{
+		log_error("Failed to list triggers");
+		return false;
+	}
+
+	if (!context.parsedOk)
+	{
+		log_error("Failed to list triggers");
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * getTriggerArray loops over the SQL result for the list of triggers and
+ * adds each one to the catalog.
+ */
+static void
+getTriggerArray(void *ctx, PGresult *result)
+{
+	SourceTriggerContext *context = (SourceTriggerContext *) ctx;
+	int nTuples = PQntuples(result);
+
+	log_debug("schema_list_triggers: %d triggers", nTuples);
+
+	for (int rowNumber = 0; rowNumber < nTuples; rowNumber++)
+	{
+		SourceTrigger trigger = { 0 };
+		char *value = PQgetvalue(result, rowNumber, 0);
+
+		if (!stringToUInt32(value, &(trigger.oid)))
+		{
+			log_error("Invalid OID \"%s\"", value);
+			context->parsedOk = false;
+			return;
+		}
+
+		value = PQgetvalue(result, rowNumber, 1);
+		strlcpy(trigger.tgname, value, sizeof(trigger.tgname));
+
+		value = PQgetvalue(result, rowNumber, 2);
+		strlcpy(trigger.nspname, value, sizeof(trigger.nspname));
+
+		value = PQgetvalue(result, rowNumber, 3);
+		strlcpy(trigger.relname, value, sizeof(trigger.relname));
+
+		value = PQgetvalue(result, rowNumber, 4);
+
+		if (!stringToUInt32(value, &(trigger.tableoid)))
+		{
+			log_error("Invalid table OID \"%s\"", value);
+			context->parsedOk = false;
+			return;
+		}
+
+		value = PQgetvalue(result, rowNumber, 5);
+		strlcpy(trigger.restoreListName, value, sizeof(trigger.restoreListName));
+
+		sformat(trigger.qname, sizeof(trigger.qname), "%s.%s",
+				trigger.nspname, trigger.tgname);
+
+		if (!catalog_add_s_trigger(context->catalog, &trigger))
+		{
+			log_error("Failed to add trigger \"%s\" to catalog", trigger.qname);
+			context->parsedOk = false;
+			return;
+		}
+	}
+
+	context->parsedOk = true;
 }

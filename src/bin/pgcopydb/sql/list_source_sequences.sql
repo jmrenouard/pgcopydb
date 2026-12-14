@@ -30,7 +30,8 @@ WITH
       JOIN pg_namespace sn ON sn.oid = s.relnamespace
       JOIN pg_roles auth ON auth.oid = s.relowner
 
-     WHERE s.relkind = 'S'
+     WHERE s.relkind = 'S' AND s.relpersistence IN ('p', 'u')
+       AND (s.relpersistence != 'u' OR NOT pg_is_in_recovery())
        AND sn.nspname !~ 'pgcopydb'
        AND NOT EXISTS (
            SELECT 1 FROM pg_depend d

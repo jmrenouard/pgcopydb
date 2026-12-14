@@ -32,6 +32,10 @@
 #define UPDATE "AS UPDATE "
 #define DELETE "AS DELETE "
 
+#define STREAM_RECONNECT_BASE_SLEEP_SECS 5
+#define STREAM_RECONNECT_MAX_SLEEP_SECS 30
+#define STREAM_RECONNECT_MAX_TOTAL_SECS 600
+
 typedef enum
 {
 	STREAM_ACTION_UNKNOWN = 0,
@@ -118,6 +122,7 @@ typedef struct LogicalMessageValuesArray
 typedef struct LogicalMessageAttribute
 {
 	char *attname; /* malloc'ed area */
+	char *typname; /* malloc'ed area, from wal2json/test_decoding "type" field */
 
 	bool isgenerated;        /* GENERATED ALWAYS AS (expr) stored column */
 	bool isidentityalways;   /* GENERATED ALWAYS AS IDENTITY column */
@@ -413,6 +418,19 @@ typedef struct TestDecodingTableCache
 
 
 /*
+ * Simple hash table to track materialized views by (nspname, relname).
+ * Used during CDC transform to skip DML targeting matviews.
+ */
+typedef struct MatViewCache
+{
+	char nspname[PG_NAMEDATALEN];
+	char relname[PG_NAMEDATALEN];
+
+	UT_hash_handle hh;
+} MatViewCache;
+
+
+/*
  * StreamContext allows tracking the progress of the ld_stream module and is
  * shared also with the ld_transform module, which has its own instance of a
  * StreamContext to track its own progress.
@@ -455,6 +473,12 @@ typedef struct StreamContext
 	/* hash table acts as a cache for tables with generated columns */
 	GeneratedColumnsCache *generatedColumnsCache;
 
+	/* hash table cache for materialized views (skip DML during CDC) */
+	MatViewCache *matViewCache;
+
+	/* table filtering configuration */
+	SourceFilters *filters;
+
 	/* per-table cache for the test_decoding parser hot path */
 	TestDecodingTableCache *testDecodingTableCache;
 
@@ -478,6 +502,7 @@ typedef struct StreamContext
 	FILE *sqlFile;
 
 	bool transactionInProgress;
+	bool pipelineBroken;        /* EPIPE on stdout, downstream process died */
 
 	/*
 	 * Output plugin identity, copied from specs->slot.plugin at context init.
@@ -596,6 +621,9 @@ typedef struct PreparedStmt
 {
 	uint32_t hash;
 	bool prepared;
+	bool filterOut;
+	char nspname[PG_NAMEDATALEN];
+	char relname[PG_NAMEDATALEN];
 
 	UT_hash_handle hh;          /* makes this structure hashable */
 } PreparedStmt;
@@ -662,6 +690,7 @@ typedef struct StreamApplyContext
 	bool endPosRecordSeen;      /* saw a record at or past endpos */
 	bool reachedEOF;
 	bool transactionInProgress;
+	bool pipelineBroken;        /* EPIPE on stdout, downstream process died */
 
 	/*
 	 * A transaction can be sent to the target before its COMMIT has reached
@@ -681,6 +710,10 @@ typedef struct StreamApplyContext
 	bool logSQL;
 
 	PreparedStmt *preparedStmt;
+
+	SourceFilters *filters;     /* table filtering configuration */
+
+	uint64_t pipelineBytes;     /* accumulated bytes in pipeline buffer */
 
 	/* target relkind cache: populated at startup, used for matview detection */
 	TargetRelkind *targetRelkindCache;
@@ -743,9 +776,14 @@ struct StreamSpecs
 	bool logSQL;
 	bool replayNoOpUpdates;
 
-	/* subprocess management: receive (prefetch) and apply (catchup) */
+	/* subprocess management: receive (prefetch), apply (catchup), and prune */
 	FollowSubProcess prefetch;
 	FollowSubProcess catchup;
+	FollowSubProcess prune;
+
+	/* CDC file prune configuration */
+	uint64_t pruneThresholdBytes;
+	int pruneMinAgeSeconds;
 
 	/* catalog handles: outputDB owned by receive, replayDB owned by apply */
 	DatabaseCatalog *sourceDB;
@@ -991,7 +1029,8 @@ bool stream_apply_init_context(StreamApplyContext *context,
 bool setupReplicationOrigin(StreamApplyContext *context);
 
 
-bool parseSQLAction(const char *query, LogicalMessageMetadata *metadata);
+bool parseSQLAction(const char *query, LogicalMessageMetadata *metadata,
+					SourceFilters *filters);
 
 bool stream_apply_find_durable_lsn(StreamApplyContext *context,
 								   uint64_t *durableLSN);
@@ -1026,6 +1065,7 @@ bool follow_start_subprocess(StreamSpecs *specs, FollowSubProcess *subprocess);
 
 bool follow_start_prefetch(StreamSpecs *specs);
 bool follow_start_catchup(StreamSpecs *specs);
+bool follow_start_prune(StreamSpecs *specs);
 
 void follow_exit_early(StreamSpecs *specs);
 bool follow_wait_subprocesses(StreamSpecs *specs);

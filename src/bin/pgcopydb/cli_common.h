@@ -65,10 +65,16 @@ typedef struct CopyDBOptions
 	bool skipExtensions;
 	bool skipCommentOnExtension;
 	bool skipCollations;
+	bool skipPublications;
+	bool skipRowSecurity;
 	bool skipVacuum;
 	bool skipAnalyze;
 	bool skipDBproperties;
 	bool skipCtidSplit;
+	bool skipXidCheck;
+	bool deferIndexes;
+	bool deferAnalyze;
+	bool deferValidateFKs;
 	bool noRolesPasswords;
 	bool replayNoOpUpdates;
 	bool failFast;
@@ -120,6 +126,12 @@ typedef struct CopyDBOptions
 	bool allDatabases;
 
 	bool dropEventTrigger;   /* pgcopydb stream event-trigger --drop */
+
+	/* CDC file prune configuration */
+	uint64_t pruneThresholdBytes;
+	char pruneThresholdPretty[BUFSIZE];
+	int pruneMinAgeSeconds;
+	char pruneMinAgePretty[BUFSIZE];
 } CopyDBOptions;
 
 extern bool outputJSON;

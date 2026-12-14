@@ -71,7 +71,10 @@ bool catalog_register_setup(DatabaseCatalog *catalog,
 							const char *snapshot,
 							uint64_t splitTablesLargerThanBytes,
 							int splitMaxParts,
-							const char *filters);
+							const char *filters,
+							bool deferIndexes,
+							bool deferAnalyze,
+							bool deferValidateFKs);
 
 bool catalog_setup_replication(DatabaseCatalog *catalog, const char *snapshot);
 
@@ -108,7 +111,9 @@ typedef enum
 	TIMING_SECTION_VACUUM,
 	TIMING_SECTION_SET_SEQUENCES,
 	TIMING_SECTION_LARGE_OBJECTS,
+	TIMING_SECTION_INDEXES_BUILT,
 	TIMING_SECTION_FINALIZE_SCHEMA,
+	TIMING_SECTION_SNAPSHOT_DONE,
 	TIMING_SECTION_TOTAL
 } TimingSection;
 
@@ -173,7 +178,10 @@ typedef struct CatalogCounts
 	uint64_t tables;
 	uint64_t indexes;
 	uint64_t constraints;
+	uint64_t fkConstraints;
 	uint64_t sequences;
+	uint64_t views;
+	uint64_t triggers;
 
 	uint64_t roles;
 	uint64_t databases;
@@ -220,6 +228,103 @@ bool catalog_lookup_s_matview_by_oid(DatabaseCatalog *catalog,
 									 CatalogMatView *result,
 									 uint32_t oid);
 bool catalog_s_matview_fetch(SQLiteQuery *query);
+
+typedef bool (CatalogMatViewIterFun)(void *context, CatalogMatView *matview);
+
+typedef struct CatalogMatViewIterator
+{
+	DatabaseCatalog *catalog;
+	CatalogMatView *matview;
+	SQLiteQuery query;
+} CatalogMatViewIterator;
+
+bool catalog_iter_s_matview(DatabaseCatalog *catalog,
+							void *context,
+							CatalogMatViewIterFun *callback);
+
+bool catalog_iter_s_matview_init(CatalogMatViewIterator *iter);
+bool catalog_iter_s_matview_next(CatalogMatViewIterator *iter);
+bool catalog_iter_s_matview_finish(CatalogMatViewIterator *iter);
+
+/*
+ * Views
+ */
+bool catalog_add_s_view(DatabaseCatalog *catalog, SourceView *view);
+bool catalog_lookup_s_view_by_oid(DatabaseCatalog *catalog,
+								  SourceView *result,
+								  uint32_t oid);
+
+typedef bool (SourceViewIterFun)(void *context, SourceView *view);
+
+typedef struct SourceViewIterator
+{
+	DatabaseCatalog *catalog;
+	SourceView *view;
+	SQLiteQuery query;
+} SourceViewIterator;
+
+bool catalog_iter_s_view(DatabaseCatalog *catalog,
+						 void *context,
+						 SourceViewIterFun *callback);
+bool catalog_iter_s_view_init(SourceViewIterator *iter);
+bool catalog_iter_s_view_next(SourceViewIterator *iter);
+bool catalog_iter_s_view_finish(SourceViewIterator *iter);
+bool catalog_s_view_fetch(SQLiteQuery *query);
+
+/*
+ * Triggers
+ */
+bool catalog_add_s_trigger(DatabaseCatalog *catalog, SourceTrigger *trigger);
+bool catalog_lookup_s_trigger_by_oid(DatabaseCatalog *catalog,
+									 SourceTrigger *result,
+									 uint32_t oid);
+
+typedef bool (SourceTriggerIterFun)(void *context, SourceTrigger *trigger);
+
+typedef struct SourceTriggerIterator
+{
+	DatabaseCatalog *catalog;
+	SourceTrigger *trigger;
+	SQLiteQuery query;
+} SourceTriggerIterator;
+
+bool catalog_iter_s_trigger(DatabaseCatalog *catalog,
+							void *context,
+							SourceTriggerIterFun *callback);
+bool catalog_iter_s_trigger_init(SourceTriggerIterator *iter);
+bool catalog_iter_s_trigger_next(SourceTriggerIterator *iter);
+bool catalog_iter_s_trigger_finish(SourceTriggerIterator *iter);
+bool catalog_s_trigger_fetch(SQLiteQuery *query);
+
+/*
+ * Foreign Key Constraints
+ */
+bool catalog_add_s_fk_constraint(DatabaseCatalog *catalog,
+								 SourceFKConstraint *fk);
+bool catalog_s_fk_constraint_fetch(SQLiteQuery *query);
+
+typedef bool (SourceFKConstraintIterFun)(void *context, SourceFKConstraint *fk);
+
+typedef struct SourceFKConstraintIterator
+{
+	DatabaseCatalog *catalog;
+	SourceFKConstraint *fk;
+	SQLiteQuery query;
+} SourceFKConstraintIterator;
+
+bool catalog_iter_s_fk_constraint(DatabaseCatalog *catalog,
+								  void *context,
+								  SourceFKConstraintIterFun *callback);
+bool catalog_iter_s_fk_constraint_init(SourceFKConstraintIterator *iter);
+bool catalog_iter_s_fk_constraint_next(SourceFKConstraintIterator *iter);
+bool catalog_iter_s_fk_constraint_finish(SourceFKConstraintIterator *iter);
+
+bool catalog_mark_view_failed(DatabaseCatalog *catalog, uint32_t oid,
+							  const char *error);
+bool catalog_mark_trigger_failed(DatabaseCatalog *catalog, uint32_t oid,
+								 const char *error);
+bool catalog_mark_view_done(DatabaseCatalog *catalog, uint32_t oid);
+bool catalog_mark_trigger_done(DatabaseCatalog *catalog, uint32_t oid);
 
 /*
  * Tables and their attributes and parts (COPY partitioning).
@@ -471,7 +576,9 @@ bool catalog_add_extension_filter(DatabaseCatalog *catalog,
 
 bool catalog_prepare_filter(DatabaseCatalog *catalog,
 							bool skipExtensions,
-							bool skipCollations);
+							bool skipCollations,
+							bool skipPublications,
+							SourceFilters *filters);
 
 typedef struct CatalogFilter
 {
@@ -711,7 +818,7 @@ bool catalog_count_summary_done_fetch(SQLiteQuery *query);
 
 typedef struct CatalogBytesCounts
 {
-	uint64_t total;       /* sum of s_table.bytes (source catalog sizes) */
+	uint64_t total;       /* sum of s_table_size.bytes for s_table rows */
 	uint64_t done;        /* sum of summary.bytes for completed tables */
 	uint64_t inProgress;  /* sum of summary.bytes for in-progress tables (last flush) */
 } CatalogBytesCounts;

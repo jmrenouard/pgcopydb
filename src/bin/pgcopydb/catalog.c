@@ -64,7 +64,10 @@ static char *sourceDBcreateTableDDLs[] = {
 	"  snapshot text, "
 	"  split_tables_larger_than integer, "
 	"  split_max_parts integer, "
-	"  filters text"
+	"  filters text, "
+	"  defer_indexes integer, "
+	"  defer_analyze integer, "
+	"  defer_validate_fks integer"
 	")",
 
 	/*
@@ -116,6 +119,19 @@ static char *sourceDBcreateTableDDLs[] = {
 	"  exclude_data boolean"
 	")",
 
+	"create table s_view("
+	"  oid integer primary key, "
+	"  qname text, nspname text, relname text, restore_list_name text, "
+	"  status text default 'pending', error text "
+	")",
+
+	"create table s_trigger("
+	"  oid integer primary key, "
+	"  tgname text, nspname text, relname text, "
+	"  tableoid integer, restore_list_name text, "
+	"  status text default 'pending', error text "
+	")",
+
 	"create table s_table_size("
 	"  oid integer primary key references s_table(oid), "
 	"  bytes integer, bytes_pretty text "
@@ -156,6 +172,13 @@ static char *sourceDBcreateTableDDLs[] = {
 	"  condeferrable bool, condeferred bool, sql text "
 	")",
 
+	"create table s_fk_constraint("
+	"  oid integer primary key, conname text, "
+	"  nspname text, relname text, qname text, "
+	"  condeferrable bool, condeferred bool, convalidated bool, "
+	"  constraintdef text "
+	")",
+
 	"create table s_seq("
 	"  oid integer, "
 	"  ownedby integer, attrelid integer, attroid integer, "
@@ -193,6 +216,15 @@ static char *sourceDBcreateTableDDLs[] = {
 	"  bytes integer, "
 	"  command text, "
 	"  unique(tableoid, partnum)"
+	")",
+
+	"create table fk_constraint_summary("
+	"  pid integer, "
+	"  conoid integer references s_fk_constraint(oid), "
+	"  start_time_epoch integer, done_time_epoch integer, duration integer, "
+	"  not_valid bool, "
+	"  command text, "
+	"  unique(conoid)"
 	")",
 
 	"create table vacuum_summary("
@@ -288,6 +320,10 @@ static char *sourceDBcreateTableDDLs[] = {
 	"create unique index s_t_rlname on s_table(restore_list_name)",
 	"create unique index s_mv_rlname on s_matview(restore_list_name)",
 	"create unique index s_mv_qname on s_matview(nspname, relname)",
+	"create unique index s_v_rlname on s_view(restore_list_name)",
+	"create unique index s_v_qname on s_view(nspname, relname)",
+	"create unique index s_tg_rlname on s_trigger(restore_list_name)",
+	"create index s_tg_table on s_trigger(tableoid)",
 	"create unique index s_ts_oid on s_table_size(oid)",
 	"create index s_a_oid_attname on s_attr(oid, attname)",
 	"create index s_a_attisgenerated on s_attr(attisgenerated) where attisgenerated",
@@ -376,6 +412,19 @@ static char *filterDBcreateTableDDLs[] = {
 	"  exclude_data boolean"
 	")",
 
+	"create table s_view("
+	"  oid integer primary key, "
+	"  qname text, nspname text, relname text, restore_list_name text, "
+	"  status text default 'pending', error text "
+	")",
+
+	"create table s_trigger("
+	"  oid integer primary key, "
+	"  tgname text, nspname text, relname text, "
+	"  tableoid integer, restore_list_name text, "
+	"  status text default 'pending', error text "
+	")",
+
 	"create table s_table_size("
 	"  oid integer primary key references s_table(oid), "
 	"  bytes integer, bytes_pretty text "
@@ -414,6 +463,13 @@ static char *filterDBcreateTableDDLs[] = {
 	"  oid integer primary key, conname text, "
 	"  indexoid references s_index(oid), "
 	"  condeferrable bool, condeferred bool, sql text "
+	")",
+
+	"create table s_fk_constraint("
+	"  oid integer primary key, conname text, "
+	"  nspname text, relname text, qname text, "
+	"  condeferrable bool, condeferred bool, convalidated bool, "
+	"  constraintdef text "
 	")",
 
 	"create table s_seq("
@@ -496,6 +552,15 @@ static char *filterDBcreateTableDDLs[] = {
 	"  unique(tableoid, partnum)"
 	")",
 
+	"create table fk_constraint_summary("
+	"  pid integer, "
+	"  conoid integer references s_fk_constraint(oid), "
+	"  start_time_epoch integer, done_time_epoch integer, duration integer, "
+	"  not_valid bool, "
+	"  command text, "
+	"  unique(conoid)"
+	")",
+
 	/* Indexes that must be present before data load (unique = INSERT OR IGNORE). */
 	"create unique index s_coll_rlname on s_coll(restore_list_name)",
 	"create index s_ec_oid on s_extension_config(extoid)",
@@ -504,6 +569,10 @@ static char *filterDBcreateTableDDLs[] = {
 	"create unique index s_t_rlname on s_table(restore_list_name)",
 	"create unique index s_mv_rlname on s_matview(restore_list_name)",
 	"create unique index s_mv_qname on s_matview(nspname, relname)",
+	"create unique index s_v_rlname on s_view(restore_list_name)",
+	"create unique index s_v_qname on s_view(nspname, relname)",
+	"create unique index s_tg_rlname on s_trigger(restore_list_name)",
+	"create index s_tg_table on s_trigger(tableoid)",
 	"create unique index s_ts_oid on s_table_size(oid)",
 	"create unique index s_i_rlname on s_index(restore_list_name)",
 	"create index s_s_rlname on s_seq(restore_list_name)",
@@ -572,6 +641,19 @@ static char *targetDBcreateTableDDLs[] = {
 	"  condeferrable bool, condeferred bool, sql text "
 	")",
 
+	"create table s_view("
+	"  oid integer primary key, "
+	"  qname text, nspname text, relname text, restore_list_name text, "
+	"  status text default 'pending', error text "
+	")",
+
+	"create table s_trigger("
+	"  oid integer primary key, "
+	"  tgname text, nspname text, relname text, "
+	"  tableoid integer, restore_list_name text, "
+	"  status text default 'pending', error text "
+	")",
+
 	"create table s_rel("
 	"  nspname text not null, relname text not null, "
 	"  relkind char(1) not null, ispopulated bool, "
@@ -596,7 +678,11 @@ static char *targetDBcreateTableDDLs[] = {
 	"create index s_n_rlname on s_namespace(restore_list_name)",
 	"create unique index s_t_qname on s_table(qname)",
 	"create unique index s_t_rlname on s_table(restore_list_name)",
-	"create unique index s_i_rlname on s_index(restore_list_name)"
+	"create unique index s_i_rlname on s_index(restore_list_name)",
+	"create unique index s_v_rlname on s_view(restore_list_name)",
+	"create unique index s_v_qname on s_view(nspname, relname)",
+	"create unique index s_tg_rlname on s_trigger(restore_list_name)",
+	"create index s_tg_table on s_trigger(tableoid)"
 };
 
 /* Deferred indexes for target DB — same two non-unique performance indexes. */
@@ -678,12 +764,15 @@ static char *sourceDBdropDDLs[] = {
 	"drop table if exists s_database_property",
 	"drop table if exists s_table",
 	"drop table if exists s_matview",
+	"drop table if exists s_view",
+	"drop table if exists s_trigger",
 	"drop table if exists s_attr",
 	"drop table if exists s_table_part",
 	"drop table if exists s_table_chksum",
 	"drop table if exists s_table_size",
 	"drop table if exists s_index",
 	"drop table if exists s_constraint",
+	"drop table if exists s_fk_constraint",
 	"drop table if exists s_seq",
 	"drop table if exists s_depend",
 
@@ -694,6 +783,7 @@ static char *sourceDBdropDDLs[] = {
 
 	"drop table if exists process",
 	"drop table if exists summary",
+	"drop table if exists fk_constraint_summary",
 	"drop table if exists s_table_parts_done",
 	"drop table if exists s_table_indexes_done",
 
@@ -716,16 +806,20 @@ static char *filterDBdropDDLs[] = {
 	"drop table if exists s_namespace",
 	"drop table if exists s_table",
 	"drop table if exists s_matview",
+	"drop table if exists s_view",
+	"drop table if exists s_trigger",
 	"drop table if exists s_attr",
 	"drop table if exists s_table_part",
 	"drop table if exists s_table_chksum",
 	"drop table if exists s_table_size",
 	"drop table if exists s_index",
 	"drop table if exists s_constraint",
+	"drop table if exists s_fk_constraint",
 	"drop table if exists s_seq",
 	"drop table if exists s_depend",
 	"drop table if exists filter",
 	"drop table if exists summary",
+	"drop table if exists fk_constraint_summary",
 
 	"drop table if exists f_schema",
 	"drop table if exists f_table"
@@ -741,6 +835,8 @@ static char *targetDBdropDDLs[] = {
 	"drop table if exists s_attr",
 	"drop table if exists s_index",
 	"drop table if exists s_constraint",
+	"drop table if exists s_view",
+	"drop table if exists s_trigger",
 	"drop table if exists s_rel",
 
 	"drop table if exists f_schema",
@@ -967,7 +1063,10 @@ catalog_register_setup_from_specs(CopyDataSpec *copySpecs)
 									snapStr,
 									copySpecs->splitTablesLargerThan.bytes,
 									copySpecs->splitMaxParts,
-									filterJson))
+									filterJson,
+									copySpecs->deferIndexes,
+									copySpecs->deferAnalyze,
+									copySpecs->deferValidateFKs))
 		{
 			/* errors have already been logged */
 			json_free_serialized_string(json);
@@ -1072,6 +1171,53 @@ catalog_register_setup_from_specs(CopyDataSpec *copySpecs)
 						  copySpecs->sourceSnapshot.snapshot);
 				return false;
 			}
+		}
+
+		/*
+		 * --defer-indexes, --defer-analyze, and --defer-validate-fks must be
+		 * consistent across resume on a full clone so post-data semantics do
+		 * not change mid-migration.
+		 */
+		if (copySpecs->section == DATA_SECTION_ALL &&
+			copySpecs->deferIndexes != setup->deferIndexes)
+		{
+			log_error("Catalogs at \"%s\" have been setup with "
+					  "--defer-indexes %s and current run uses %s; "
+					  "resume with the same flag value",
+					  sourceDB->dbfile,
+					  setup->deferIndexes ? "enabled" : "disabled",
+					  copySpecs->deferIndexes ? "enabled" : "disabled");
+
+			json_free_serialized_string(json);
+			return false;
+		}
+
+		if (copySpecs->section == DATA_SECTION_ALL &&
+			copySpecs->deferAnalyze != setup->deferAnalyze)
+		{
+			log_error("Catalogs at \"%s\" have been setup with "
+					  "--defer-analyze %s and current run uses %s; "
+					  "resume with the same flag value",
+					  sourceDB->dbfile,
+					  setup->deferAnalyze ? "enabled" : "disabled",
+					  copySpecs->deferAnalyze ? "enabled" : "disabled");
+
+			json_free_serialized_string(json);
+			return false;
+		}
+
+		if (copySpecs->section == DATA_SECTION_ALL &&
+			copySpecs->deferValidateFKs != setup->deferValidateFKs)
+		{
+			log_error("Catalogs at \"%s\" have been setup with "
+					  "--defer-validate-fks %s and current run uses %s; "
+					  "resume with the same flag value",
+					  sourceDB->dbfile,
+					  setup->deferValidateFKs ? "enabled" : "disabled",
+					  copySpecs->deferValidateFKs ? "enabled" : "disabled");
+
+			json_free_serialized_string(json);
+			return false;
 		}
 
 		/* skip comparing --split-tables-larger-than values unless needed */
@@ -1329,41 +1475,33 @@ catalog_register_setup_from_specs(CopyDataSpec *copySpecs)
 				 * function and must see the same stored JSON or they would
 				 * trigger Case 2 (both sides non-NONE but mismatched).
 				 */
-				SourceFilterType storedType =
-					catalog_stored_filter_type(setup->filters);
 
-				if (storedType != SOURCE_FILTER_TYPE_NONE)
+				/*
+				 * Case 3: catalog was created with filters; the current
+				 * command has none (e.g. pgcopydb clone without --filters,
+				 * pgcopydb stream catchup, pgcopydb follow). Load the full
+				 * filter structure from the stored JSON so CDC transform/apply
+				 * filtering has the in-memory filter lists as well as type.
+				 */
+				if (!filters_from_json(setup->filters, filters))
 				{
-					filters->type = storedType;
+					SourceFilterType storedType =
+						catalog_stored_filter_type(setup->filters);
 
-					json_free_serialized_string(json);
-
-					JSON_Value *jsAdopted = json_value_init_object();
-
-					if (!filters_as_json(filters, jsAdopted))
+					if (storedType != SOURCE_FILTER_TYPE_NONE)
 					{
-						/* errors have already been logged */
-						return false;
+						filters->type = storedType;
 					}
-
-					json = json_serialize_to_string(jsAdopted);
-
-					if (!catalog_update_filters(sourceDB, json))
+					else
 					{
-						log_error("Failed to update filters in catalog database");
+						log_error("Failed to parse filters from catalog: %s",
+								  setup->filters);
 						json_free_serialized_string(json);
 						return false;
 					}
-
-					if (setup->filters != NULL)
-					{
-						free(setup->filters);
-					}
-					setup->filters = strdup(json);
 				}
 
-				log_debug("Adopting catalog's stored filter type (%s) for "
-						  "this command",
+				log_debug("Loaded catalog filters (%s) for this command",
 						  filterTypeToString(filters->type));
 			}
 			else
@@ -2099,7 +2237,10 @@ catalog_register_setup(DatabaseCatalog *catalog,
 					   const char *snapshot,
 					   uint64_t splitTablesLargerThanBytes,
 					   int splitMaxParts,
-					   const char *filters)
+					   const char *filters,
+					   bool deferIndexes,
+					   bool deferAnalyze,
+					   bool deferValidateFKs)
 {
 	sqlite3 *db = catalog->db;
 
@@ -2112,8 +2253,9 @@ catalog_register_setup(DatabaseCatalog *catalog,
 	char *sql =
 		"insert into setup("
 		"  id, source_pg_uri, target_pg_uri, snapshot, filters, "
+		"  defer_indexes, defer_analyze, defer_validate_fks, "
 		"  split_tables_larger_than, split_max_parts) "
-		"values($1, $2, $3, $4, $5, $6, $7)";
+		"values($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
 
 	SQLiteQuery query = { 0 };
 
@@ -2123,7 +2265,18 @@ catalog_register_setup(DatabaseCatalog *catalog,
 		{ BIND_PARAMETER_TYPE_TEXT, "target_pg_uri", 0, (char *) target_pg_uri },
 		{ BIND_PARAMETER_TYPE_TEXT, "snapshot", 0, (char *) snapshot },
 		{ BIND_PARAMETER_TYPE_TEXT, "filters", 0, (char *) filters },
-
+		{
+			BIND_PARAMETER_TYPE_INT, "defer_indexes",
+			deferIndexes ? 1 : 0, NULL
+		},
+		{
+			BIND_PARAMETER_TYPE_INT, "defer_analyze",
+			deferAnalyze ? 1 : 0, NULL
+		},
+		{
+			BIND_PARAMETER_TYPE_INT, "defer_validate_fks",
+			deferValidateFKs ? 1 : 0, NULL
+		},
 		{
 			BIND_PARAMETER_TYPE_INT64, "split_tables_larger_than",
 			splitTablesLargerThanBytes, NULL
@@ -2136,19 +2289,13 @@ catalog_register_setup(DatabaseCatalog *catalog,
 
 	int count = sizeof(params) / sizeof(params[0]);
 
-	/*
-	 * skip splitTableLargerThanBytes, and splitMaxParts when
-	 * splitTableLargerThanBytes has not been set.
-	 *
-	 * skip only splitMaxParts when only splitMaxParts has not been
-	 * set.
-	 */
 	if (splitTablesLargerThanBytes == 0)
 	{
 		sql =
 			"insert into setup("
-			"  id, source_pg_uri, target_pg_uri, snapshot, filters) "
-			"values($1, $2, $3, $4, $5)";
+			"  id, source_pg_uri, target_pg_uri, snapshot, filters, "
+			"  defer_indexes, defer_analyze, defer_validate_fks) "
+			"values($1, $2, $3, $4, $5, $6, $7, $8)";
 
 		count -= 2;
 	}
@@ -2157,8 +2304,9 @@ catalog_register_setup(DatabaseCatalog *catalog,
 		sql =
 			"insert into setup("
 			"  id, source_pg_uri, target_pg_uri, snapshot, filters, "
+			"  defer_indexes, defer_analyze, defer_validate_fks, "
 			"  split_tables_larger_than) "
-			"values($1, $2, $3, $4, $5, $6)";
+			"values($1, $2, $3, $4, $5, $6, $7, $8, $9)";
 
 		--count;
 	}
@@ -2212,6 +2360,9 @@ catalog_setup(DatabaseCatalog *catalog)
 	catalog->setup.filters = NULL;
 	catalog->setup.splitTablesLargerThanBytes = 0;
 	catalog->setup.splitMaxParts = 0;
+	catalog->setup.deferIndexes = false;
+	catalog->setup.deferAnalyze = false;
+	catalog->setup.deferValidateFKs = false;
 
 	SQLiteQuery query = {
 		.context = &(catalog->setup),
@@ -2220,7 +2371,8 @@ catalog_setup(DatabaseCatalog *catalog)
 
 	char *sql =
 		"select id, source_pg_uri, target_pg_uri, snapshot, "
-		"       split_tables_larger_than, split_max_parts, filters "
+		"       split_tables_larger_than, split_max_parts, filters, "
+		"       defer_indexes, defer_analyze, defer_validate_fks "
 		"from setup";
 
 	if (!semaphore_lock(&(catalog->sema)))
@@ -2493,6 +2645,18 @@ catalog_setup_fetch(SQLiteQuery *query)
 				(char *) sqlite3_column_text(query->ppStmt, 6),
 				bytes);
 	}
+
+	setup->deferIndexes =
+		sqlite3_column_type(query->ppStmt, 7) != SQLITE_NULL &&
+		sqlite3_column_int(query->ppStmt, 7) == 1;
+
+	setup->deferAnalyze =
+		sqlite3_column_type(query->ppStmt, 8) != SQLITE_NULL &&
+		sqlite3_column_int(query->ppStmt, 8) == 1;
+
+	setup->deferValidateFKs =
+		sqlite3_column_type(query->ppStmt, 9) != SQLITE_NULL &&
+		sqlite3_column_int(query->ppStmt, 9) == 1;
 
 	return true;
 }
@@ -3293,6 +3457,139 @@ catalog_s_matview_fetch(SQLiteQuery *query)
 	entry->excludeData = sqlite3_column_int64(query->ppStmt, 4) == 1;
 
 	return true;
+}
+
+
+/*
+ * catalog_iter_s_matview iterates over all materialized views in our catalog.
+ */
+bool
+catalog_iter_s_matview(DatabaseCatalog *catalog,
+					   void *context,
+					   CatalogMatViewIterFun *callback)
+{
+	CatalogMatViewIterator *iter =
+		(CatalogMatViewIterator *) calloc(1, sizeof(CatalogMatViewIterator));
+
+	if (iter == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	iter->catalog = catalog;
+
+	if (!catalog_iter_s_matview_init(iter))
+	{
+		free(iter);
+		return false;
+	}
+
+	for (;;)
+	{
+		if (!catalog_iter_s_matview_next(iter))
+		{
+			(void) catalog_iter_s_matview_finish(iter);
+			free(iter);
+			return false;
+		}
+
+		CatalogMatView *matview = iter->matview;
+
+		if (matview == NULL)
+		{
+			if (!catalog_iter_s_matview_finish(iter))
+			{
+				free(iter);
+				return false;
+			}
+
+			break;
+		}
+
+		if (!(*callback)(context, matview))
+		{
+			log_error("Failed to iterate over list of materialized views, "
+					  "see above for details");
+			(void) catalog_iter_s_matview_finish(iter);
+			free(iter);
+			return false;
+		}
+	}
+
+	free(iter);
+	return true;
+}
+
+
+bool
+catalog_iter_s_matview_init(CatalogMatViewIterator *iter)
+{
+	sqlite3 *db = iter->catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_iter_s_matview_init: db is NULL");
+		return false;
+	}
+
+	iter->matview = (CatalogMatView *) calloc(1, sizeof(CatalogMatView));
+
+	if (iter->matview == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	char *sql =
+		"  select oid, nspname, relname, restore_list_name, exclude_data"
+		"    from s_matview";
+
+	SQLiteQuery *query = &(iter->query);
+
+	query->context = iter->matview;
+	query->fetchFunction = &catalog_s_matview_fetch;
+
+	if (!catalog_sql_prepare(db, sql, query))
+	{
+		return false;
+	}
+
+	return true;
+}
+
+
+bool
+catalog_iter_s_matview_next(CatalogMatViewIterator *iter)
+{
+	SQLiteQuery *query = &(iter->query);
+	int rc = catalog_sql_step(query);
+
+	if (rc == SQLITE_DONE)
+	{
+		free(iter->matview);
+		iter->matview = NULL;
+		return true;
+	}
+
+	if (rc != SQLITE_ROW)
+	{
+		return false;
+	}
+
+	if (!(*query->fetchFunction)(query))
+	{
+		return false;
+	}
+
+	return true;
+}
+
+
+bool
+catalog_iter_s_matview_finish(CatalogMatViewIterator *iter)
+{
+	return catalog_sql_finalize(&(iter->query));
 }
 
 
@@ -4286,7 +4583,10 @@ catalog_count_objects(DatabaseCatalog *catalog, CatalogCounts *count)
 				"       0 as nsp,"
 				"       0 as ext,"
 				"       0 as colls,"
-				"       0 as pg_depend";
+				"       0 as pg_depend,"
+				"       (select count(1) as fk from s_fk_constraint),"
+				"       (select count(1) as vw from s_view),"
+				"       (select count(1) as tg from s_trigger)";
 			break;
 		}
 
@@ -4302,7 +4602,10 @@ catalog_count_objects(DatabaseCatalog *catalog, CatalogCounts *count)
 				"       (select count(1) as nsp from s_namespace),"
 				"       (select count(1) as ext from s_extension),"
 				"       (select count(1) as col from s_coll),"
-				"       (select count(1) as dep from s_depend)";
+				"       (select count(1) as dep from s_depend),"
+				"       0 as fk,"
+				"       (select count(1) as vw from s_view),"
+				"       (select count(1) as tg from s_trigger)";
 			break;
 		}
 
@@ -4318,7 +4621,10 @@ catalog_count_objects(DatabaseCatalog *catalog, CatalogCounts *count)
 				"       (select count(1) as nsp from s_namespace),"
 				"       0 as ext,"
 				"       0 as colls,"
-				"       0 as pg_depend";
+				"       0 as pg_depend,"
+				"       0 as fk,"
+				"       (select count(1) as vw from s_view),"
+				"       (select count(1) as tg from s_trigger)";
 			break;
 		}
 
@@ -4327,7 +4633,7 @@ catalog_count_objects(DatabaseCatalog *catalog, CatalogCounts *count)
 		{
 			/* CDC databases don't have schema objects to count */
 			sql =
-				"select 0,0,0,0,0,0,0,0,0,0";
+				"select 0,0,0,0,0,0,0,0,0,0,0,0,0";
 			break;
 		}
 
@@ -4381,6 +4687,9 @@ catalog_count_fetch(SQLiteQuery *query)
 	count->extensions = sqlite3_column_int64(query->ppStmt, 7);
 	count->colls = sqlite3_column_int64(query->ppStmt, 8);
 	count->depends = sqlite3_column_int64(query->ppStmt, 9);
+	count->fkConstraints = sqlite3_column_int64(query->ppStmt, 10);
+	count->views = sqlite3_column_int64(query->ppStmt, 11);
+	count->triggers = sqlite3_column_int64(query->ppStmt, 12);
 
 	return true;
 }
@@ -5698,6 +6007,911 @@ catalog_add_s_constraint(DatabaseCatalog *catalog, SourceIndex *index)
 	}
 
 	return true;
+}
+
+
+/*
+ * catalog_add_s_fk_constraint adds a foreign key constraint to the catalog.
+ */
+bool
+catalog_add_s_fk_constraint(DatabaseCatalog *catalog, SourceFKConstraint *fk)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_add_s_fk_constraint: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"insert into s_fk_constraint("
+		"  oid, conname, nspname, relname, qname, "
+		"  condeferrable, condeferred, convalidated, constraintdef) "
+		"values($1, $2, $3, $4, $5, $6, $7, $8, $9)";
+
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "oid", fk->oid, NULL },
+		{ BIND_PARAMETER_TYPE_TEXT, "conname", 0, fk->conname },
+		{ BIND_PARAMETER_TYPE_TEXT, "nspname", 0, fk->nspname },
+		{ BIND_PARAMETER_TYPE_TEXT, "relname", 0, fk->relname },
+		{ BIND_PARAMETER_TYPE_TEXT, "qname", 0, fk->tableQname },
+		{ BIND_PARAMETER_TYPE_INT, "condeferrable", fk->condeferrable ? 1 : 0, NULL },
+		{ BIND_PARAMETER_TYPE_INT, "condeferred", fk->condeferred ? 1 : 0, NULL },
+		{ BIND_PARAMETER_TYPE_INT, "convalidated", fk->convalidated ? 1 : 0, NULL },
+		{ BIND_PARAMETER_TYPE_TEXT, "constraintdef", 0, fk->constraintDef }
+	};
+
+	int count = sizeof(params) / sizeof(params[0]);
+
+	if (!catalog_sql_bind(&query, params, count))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_s_fk_constraint_fetch(SQLiteQuery *query)
+{
+	SourceFKConstraint *fk = (SourceFKConstraint *) query->context;
+
+	bzero(fk, sizeof(SourceFKConstraint));
+
+	fk->oid = sqlite3_column_int64(query->ppStmt, 0);
+
+	if (sqlite3_column_type(query->ppStmt, 1) != SQLITE_NULL)
+	{
+		strlcpy(fk->conname,
+				(char *) sqlite3_column_text(query->ppStmt, 1),
+				sizeof(fk->conname));
+	}
+
+	if (sqlite3_column_type(query->ppStmt, 2) != SQLITE_NULL)
+	{
+		strlcpy(fk->nspname,
+				(char *) sqlite3_column_text(query->ppStmt, 2),
+				sizeof(fk->nspname));
+	}
+
+	if (sqlite3_column_type(query->ppStmt, 3) != SQLITE_NULL)
+	{
+		strlcpy(fk->relname,
+				(char *) sqlite3_column_text(query->ppStmt, 3),
+				sizeof(fk->relname));
+	}
+
+	if (sqlite3_column_type(query->ppStmt, 4) != SQLITE_NULL)
+	{
+		strlcpy(fk->tableQname,
+				(char *) sqlite3_column_text(query->ppStmt, 4),
+				sizeof(fk->tableQname));
+	}
+
+	fk->condeferrable = sqlite3_column_int(query->ppStmt, 5) == 1;
+	fk->condeferred = sqlite3_column_int(query->ppStmt, 6) == 1;
+	fk->convalidated = sqlite3_column_int(query->ppStmt, 7) == 1;
+
+	if (sqlite3_column_type(query->ppStmt, 8) != SQLITE_NULL)
+	{
+		int len = sqlite3_column_bytes(query->ppStmt, 8);
+		int bytes = len + 1;
+
+		fk->constraintDef = (char *) calloc(bytes, sizeof(char));
+
+		if (fk->constraintDef == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+
+		strlcpy(fk->constraintDef,
+				(char *) sqlite3_column_text(query->ppStmt, 8),
+				bytes);
+	}
+
+	return true;
+}
+
+
+bool
+catalog_iter_s_fk_constraint(DatabaseCatalog *catalog,
+							 void *context,
+							 SourceFKConstraintIterFun *callback)
+{
+	SourceFKConstraintIterator *iter =
+		(SourceFKConstraintIterator *) calloc(1,
+											  sizeof(SourceFKConstraintIterator));
+
+	if (iter == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	iter->catalog = catalog;
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		free(iter);
+		return false;
+	}
+
+	if (!catalog_iter_s_fk_constraint_init(iter))
+	{
+		(void) semaphore_unlock(&(catalog->sema));
+		free(iter);
+		return false;
+	}
+
+	for (;;)
+	{
+		if (!catalog_iter_s_fk_constraint_next(iter))
+		{
+			(void) catalog_iter_s_fk_constraint_finish(iter);
+			(void) semaphore_unlock(&(catalog->sema));
+			free(iter);
+			return false;
+		}
+
+		SourceFKConstraint *fk = iter->fk;
+
+		if (fk == NULL)
+		{
+			if (!catalog_iter_s_fk_constraint_finish(iter))
+			{
+				(void) semaphore_unlock(&(catalog->sema));
+				free(iter);
+				return false;
+			}
+
+			break;
+		}
+
+		bool ok = (*callback)(context, fk);
+
+		free(fk->constraintDef);
+		fk->constraintDef = NULL;
+
+		if (!ok)
+		{
+			(void) catalog_iter_s_fk_constraint_finish(iter);
+			(void) semaphore_unlock(&(catalog->sema));
+			free(iter);
+			return false;
+		}
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+	free(iter);
+	return true;
+}
+
+
+bool
+catalog_iter_s_fk_constraint_init(SourceFKConstraintIterator *iter)
+{
+	sqlite3 *db = iter->catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_iter_s_fk_constraint_init: db is NULL");
+		return false;
+	}
+
+	iter->fk = (SourceFKConstraint *) calloc(1, sizeof(SourceFKConstraint));
+
+	if (iter->fk == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	char *sql =
+		"  select oid, conname, nspname, relname, qname, "
+		"         condeferrable, condeferred, convalidated, constraintdef "
+		"    from s_fk_constraint "
+		"order by nspname, relname, conname";
+
+	SQLiteQuery *query = &(iter->query);
+
+	query->context = iter->fk;
+	query->fetchFunction = &catalog_s_fk_constraint_fetch;
+
+	return catalog_sql_prepare(db, sql, query);
+}
+
+
+bool
+catalog_iter_s_fk_constraint_next(SourceFKConstraintIterator *iter)
+{
+	SQLiteQuery *query = &(iter->query);
+	int rc = catalog_sql_step(query);
+
+	if (rc == SQLITE_DONE)
+	{
+		free(iter->fk);
+		iter->fk = NULL;
+		return true;
+	}
+
+	if (rc != SQLITE_ROW)
+	{
+		return false;
+	}
+
+	return (*query->fetchFunction)(query);
+}
+
+
+bool
+catalog_iter_s_fk_constraint_finish(SourceFKConstraintIterator *iter)
+{
+	return catalog_sql_finalize(&(iter->query));
+}
+
+
+/*
+ * Views
+ */
+bool
+catalog_add_s_view(DatabaseCatalog *catalog, SourceView *view)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_add_s_view: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"insert or ignore into s_view("
+		"  oid, qname, nspname, relname, restore_list_name) "
+		"values($1, $2, $3, $4, $5)";
+
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "oid", view->oid, NULL },
+		{ BIND_PARAMETER_TYPE_TEXT, "qname", 0, view->qname },
+		{ BIND_PARAMETER_TYPE_TEXT, "nspname", 0, view->nspname },
+		{ BIND_PARAMETER_TYPE_TEXT, "relname", 0, view->relname },
+		{ BIND_PARAMETER_TYPE_TEXT, "restore_list_name", 0, view->restoreListName }
+	};
+
+	int count = sizeof(params) / sizeof(params[0]);
+
+	if (!catalog_sql_bind(&query, params, count))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_s_view_fetch(SQLiteQuery *query)
+{
+	SourceView *view = (SourceView *) query->context;
+
+	bzero(view, sizeof(SourceView));
+
+	view->oid = sqlite3_column_int64(query->ppStmt, 0);
+
+	if (sqlite3_column_type(query->ppStmt, 1) != SQLITE_NULL)
+	{
+		strlcpy(view->qname,
+				(char *) sqlite3_column_text(query->ppStmt, 1),
+				sizeof(view->qname));
+	}
+
+	if (sqlite3_column_type(query->ppStmt, 2) != SQLITE_NULL)
+	{
+		strlcpy(view->nspname,
+				(char *) sqlite3_column_text(query->ppStmt, 2),
+				sizeof(view->nspname));
+	}
+
+	if (sqlite3_column_type(query->ppStmt, 3) != SQLITE_NULL)
+	{
+		strlcpy(view->relname,
+				(char *) sqlite3_column_text(query->ppStmt, 3),
+				sizeof(view->relname));
+	}
+
+	if (sqlite3_column_type(query->ppStmt, 4) != SQLITE_NULL)
+	{
+		strlcpy(view->restoreListName,
+				(char *) sqlite3_column_text(query->ppStmt, 4),
+				sizeof(view->restoreListName));
+	}
+
+	return true;
+}
+
+
+bool
+catalog_lookup_s_view_by_oid(DatabaseCatalog *catalog,
+							 SourceView *result,
+							 uint32_t oid)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_lookup_s_view_by_oid: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"  select oid, qname, nspname, relname, restore_list_name"
+		"    from s_view "
+		"   where oid = $1 ";
+
+	SQLiteQuery query = {
+		.context = result,
+		.fetchFunction = &catalog_s_view_fetch
+	};
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "oid", oid, NULL }
+	};
+
+	if (!catalog_sql_bind(&query, params, 1))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_iter_s_view(DatabaseCatalog *catalog,
+					void *context,
+					SourceViewIterFun *callback)
+{
+	SourceViewIterator *iter =
+		(SourceViewIterator *) calloc(1, sizeof(SourceViewIterator));
+
+	if (iter == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	iter->catalog = catalog;
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		free(iter);
+		return false;
+	}
+
+	if (!catalog_iter_s_view_init(iter))
+	{
+		(void) semaphore_unlock(&(catalog->sema));
+		free(iter);
+		return false;
+	}
+
+	for (;;)
+	{
+		if (!catalog_iter_s_view_next(iter))
+		{
+			(void) catalog_iter_s_view_finish(iter);
+			(void) semaphore_unlock(&(catalog->sema));
+			free(iter);
+			return false;
+		}
+
+		SourceView *view = iter->view;
+
+		if (view == NULL)
+		{
+			if (!catalog_iter_s_view_finish(iter))
+			{
+				(void) semaphore_unlock(&(catalog->sema));
+				free(iter);
+				return false;
+			}
+
+			break;
+		}
+
+		if (!(*callback)(context, view))
+		{
+			(void) catalog_iter_s_view_finish(iter);
+			(void) semaphore_unlock(&(catalog->sema));
+			free(iter);
+			return false;
+		}
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+	free(iter);
+	return true;
+}
+
+
+bool
+catalog_iter_s_view_init(SourceViewIterator *iter)
+{
+	sqlite3 *db = iter->catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_iter_s_view_init: db is NULL");
+		return false;
+	}
+
+	iter->view = (SourceView *) calloc(1, sizeof(SourceView));
+
+	if (iter->view == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	char *sql =
+		"  select oid, qname, nspname, relname, restore_list_name "
+		"    from s_view "
+		"order by nspname, relname";
+
+	SQLiteQuery *query = &(iter->query);
+
+	query->context = iter->view;
+	query->fetchFunction = &catalog_s_view_fetch;
+
+	return catalog_sql_prepare(db, sql, query);
+}
+
+
+bool
+catalog_iter_s_view_next(SourceViewIterator *iter)
+{
+	SQLiteQuery *query = &(iter->query);
+	int rc = catalog_sql_step(query);
+
+	if (rc == SQLITE_DONE)
+	{
+		free(iter->view);
+		iter->view = NULL;
+		return true;
+	}
+
+	if (rc != SQLITE_ROW)
+	{
+		return false;
+	}
+
+	return (*query->fetchFunction)(query);
+}
+
+
+bool
+catalog_iter_s_view_finish(SourceViewIterator *iter)
+{
+	return catalog_sql_finalize(&(iter->query));
+}
+
+
+/*
+ * Triggers
+ */
+bool
+catalog_add_s_trigger(DatabaseCatalog *catalog, SourceTrigger *trigger)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_add_s_trigger: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"insert or ignore into s_trigger("
+		"  oid, tgname, nspname, relname, tableoid, restore_list_name) "
+		"values($1, $2, $3, $4, $5, $6)";
+
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "oid", trigger->oid, NULL },
+		{ BIND_PARAMETER_TYPE_TEXT, "tgname", 0, trigger->tgname },
+		{ BIND_PARAMETER_TYPE_TEXT, "nspname", 0, trigger->nspname },
+		{ BIND_PARAMETER_TYPE_TEXT, "relname", 0, trigger->relname },
+		{ BIND_PARAMETER_TYPE_INT64, "tableoid", trigger->tableoid, NULL },
+		{ BIND_PARAMETER_TYPE_TEXT, "restore_list_name", 0,
+		  trigger->restoreListName }
+	};
+
+	int count = sizeof(params) / sizeof(params[0]);
+
+	if (!catalog_sql_bind(&query, params, count))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_s_trigger_fetch(SQLiteQuery *query)
+{
+	SourceTrigger *trigger = (SourceTrigger *) query->context;
+
+	bzero(trigger, sizeof(SourceTrigger));
+
+	trigger->oid = sqlite3_column_int64(query->ppStmt, 0);
+
+	if (sqlite3_column_type(query->ppStmt, 1) != SQLITE_NULL)
+	{
+		strlcpy(trigger->tgname,
+				(char *) sqlite3_column_text(query->ppStmt, 1),
+				sizeof(trigger->tgname));
+	}
+
+	if (sqlite3_column_type(query->ppStmt, 2) != SQLITE_NULL)
+	{
+		strlcpy(trigger->nspname,
+				(char *) sqlite3_column_text(query->ppStmt, 2),
+				sizeof(trigger->nspname));
+	}
+
+	if (sqlite3_column_type(query->ppStmt, 3) != SQLITE_NULL)
+	{
+		strlcpy(trigger->relname,
+				(char *) sqlite3_column_text(query->ppStmt, 3),
+				sizeof(trigger->relname));
+	}
+
+	trigger->tableoid = sqlite3_column_int64(query->ppStmt, 4);
+
+	if (sqlite3_column_type(query->ppStmt, 5) != SQLITE_NULL)
+	{
+		strlcpy(trigger->restoreListName,
+				(char *) sqlite3_column_text(query->ppStmt, 5),
+				sizeof(trigger->restoreListName));
+	}
+
+	sformat(trigger->qname, sizeof(trigger->qname), "%s.%s",
+			trigger->nspname, trigger->tgname);
+
+	return true;
+}
+
+
+bool
+catalog_lookup_s_trigger_by_oid(DatabaseCatalog *catalog,
+								SourceTrigger *result,
+								uint32_t oid)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_lookup_s_trigger_by_oid: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"  select oid, tgname, nspname, relname, tableoid, restore_list_name"
+		"    from s_trigger "
+		"   where oid = $1 ";
+
+	SQLiteQuery query = {
+		.context = result,
+		.fetchFunction = &catalog_s_trigger_fetch
+	};
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "oid", oid, NULL }
+	};
+
+	if (!catalog_sql_bind(&query, params, 1))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_iter_s_trigger(DatabaseCatalog *catalog,
+					   void *context,
+					   SourceTriggerIterFun *callback)
+{
+	SourceTriggerIterator *iter =
+		(SourceTriggerIterator *) calloc(1, sizeof(SourceTriggerIterator));
+
+	if (iter == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	iter->catalog = catalog;
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		free(iter);
+		return false;
+	}
+
+	if (!catalog_iter_s_trigger_init(iter))
+	{
+		(void) semaphore_unlock(&(catalog->sema));
+		free(iter);
+		return false;
+	}
+
+	for (;;)
+	{
+		if (!catalog_iter_s_trigger_next(iter))
+		{
+			(void) catalog_iter_s_trigger_finish(iter);
+			(void) semaphore_unlock(&(catalog->sema));
+			free(iter);
+			return false;
+		}
+
+		SourceTrigger *trigger = iter->trigger;
+
+		if (trigger == NULL)
+		{
+			if (!catalog_iter_s_trigger_finish(iter))
+			{
+				(void) semaphore_unlock(&(catalog->sema));
+				free(iter);
+				return false;
+			}
+
+			break;
+		}
+
+		if (!(*callback)(context, trigger))
+		{
+			(void) catalog_iter_s_trigger_finish(iter);
+			(void) semaphore_unlock(&(catalog->sema));
+			free(iter);
+			return false;
+		}
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+	free(iter);
+	return true;
+}
+
+
+bool
+catalog_iter_s_trigger_init(SourceTriggerIterator *iter)
+{
+	sqlite3 *db = iter->catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_iter_s_trigger_init: db is NULL");
+		return false;
+	}
+
+	iter->trigger = (SourceTrigger *) calloc(1, sizeof(SourceTrigger));
+
+	if (iter->trigger == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	char *sql =
+		"  select oid, tgname, nspname, relname, tableoid, restore_list_name "
+		"    from s_trigger "
+		"order by tableoid, tgname";
+
+	SQLiteQuery *query = &(iter->query);
+
+	query->context = iter->trigger;
+	query->fetchFunction = &catalog_s_trigger_fetch;
+
+	return catalog_sql_prepare(db, sql, query);
+}
+
+
+bool
+catalog_iter_s_trigger_next(SourceTriggerIterator *iter)
+{
+	SQLiteQuery *query = &(iter->query);
+	int rc = catalog_sql_step(query);
+
+	if (rc == SQLITE_DONE)
+	{
+		free(iter->trigger);
+		iter->trigger = NULL;
+		return true;
+	}
+
+	if (rc != SQLITE_ROW)
+	{
+		return false;
+	}
+
+	return (*query->fetchFunction)(query);
+}
+
+
+bool
+catalog_iter_s_trigger_finish(SourceTriggerIterator *iter)
+{
+	return catalog_sql_finalize(&(iter->query));
+}
+
+
+bool
+catalog_mark_view_failed(DatabaseCatalog *catalog, uint32_t oid,
+						 const char *error)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_mark_view_failed: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"update s_view set status = 'failed', error = $1 where oid = $2";
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_TEXT, "error", 0, (char *) error },
+		{ BIND_PARAMETER_TYPE_INT64, "oid", oid, NULL }
+	};
+
+	if (!catalog_sql_bind(&query, params, 2))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_mark_trigger_failed(DatabaseCatalog *catalog, uint32_t oid,
+							const char *error)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_mark_trigger_failed: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"update s_trigger set status = 'failed', error = $1 where oid = $2";
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_TEXT, "error", 0, (char *) error },
+		{ BIND_PARAMETER_TYPE_INT64, "oid", oid, NULL }
+	};
+
+	if (!catalog_sql_bind(&query, params, 2))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_mark_view_done(DatabaseCatalog *catalog, uint32_t oid)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_mark_view_done: db is NULL");
+		return false;
+	}
+
+	char *sql = "update s_view set status = 'done' where oid = $1";
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "oid", oid, NULL }
+	};
+
+	if (!catalog_sql_bind(&query, params, 1))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_mark_trigger_done(DatabaseCatalog *catalog, uint32_t oid)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: catalog_mark_trigger_done: db is NULL");
+		return false;
+	}
+
+	char *sql = "update s_trigger set status = 'done' where oid = $1";
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "oid", oid, NULL }
+	};
+
+	if (!catalog_sql_bind(&query, params, 1))
+	{
+		return false;
+	}
+
+	return catalog_sql_execute_once(&query);
 }
 
 
@@ -7481,7 +8695,9 @@ catalog_add_extension_filter(DatabaseCatalog *catalog,
 bool
 catalog_prepare_filter(DatabaseCatalog *catalog,
 					   bool skipExtensions,
-					   bool skipCollations)
+					   bool skipCollations,
+					   bool skipPublications,
+					   SourceFilters *filters)
 {
 	sqlite3 *db = catalog->db;
 
@@ -7607,8 +8823,24 @@ catalog_prepare_filter(DatabaseCatalog *catalog,
 	/*
 	 * In some cases with sequences we might want to skip adding a dependency
 	 * in our hash table here. See the previous discussion for details.
+	 *
+	 * When extension filtering is active, exclude extension dependencies
+	 * (deptype='e') because they will be inserted separately with
+	 * kind='extension-object' below only for filtered extensions.
 	 */
+	bool hasExtensionFilters = (filters != NULL) &&
+							   (filters->excludeExtensionList.count > 0 ||
+								filters->includeOnlyExtensionList.count > 0);
+
 	char *s_depend_sql =
+		hasExtensionFilters ?
+		"insert or ignore into filter(catoid, oid, restore_list_name, kind) "
+		"     select distinct classid, objid, identity as restore_list_name, 'pg_depend' "
+		"       from s_depend d "
+		"      where not exists"
+		"            (select 1 from source.s_seq ss where ss.oid = d.objid) "
+		"        and d.deptype != 'e' "
+		:
 		"insert or ignore into filter(catoid, oid, restore_list_name, kind) "
 		"     select distinct classid, objid, identity as restore_list_name, 'pg_depend' "
 		"       from s_depend d "
@@ -7727,6 +8959,77 @@ catalog_prepare_filter(DatabaseCatalog *catalog,
 	{
 		/* errors have already been logged */
 		return false;
+	}
+
+	/*
+	 * Filter all database objects that belong to filtered extensions
+	 * (tables, functions, types, operators, schemas, etc.) using deptype='e'.
+	 */
+	if (hasExtensionFilters)
+	{
+		char *filter_extension_objects_sql =
+			"insert or ignore into filter(catoid, oid, restore_list_name, kind) "
+			"     select distinct d.classid, d.objid, d.identity, 'extension-object' "
+			"       from s_depend d "
+			"      where d.deptype = 'e' "
+			"        and d.refclassid = "
+			"            (select oid from catnames where catname = 'pg_extension') "
+			"        and d.refobjid in "
+			"            (select oid from filter where kind = 'extension')";
+
+		if (!catalog_sql_prepare(db, filter_extension_objects_sql, &query))
+		{
+			/* errors have already been logged */
+			return false;
+		}
+
+		if (!catalog_sql_execute_once(&query))
+		{
+			/* errors have already been logged */
+			return false;
+		}
+	}
+
+	/*
+	 * Implement [exclude-event-trigger]: insert event trigger names directly
+	 * into filter so pg_restore skips them by name.
+	 */
+	if (filters != NULL && filters->excludeEventTriggerList.count > 0)
+	{
+		for (int i = 0; i < filters->excludeEventTriggerList.count; i++)
+		{
+			SourceFilterEventTrigger *evt =
+				&(filters->excludeEventTriggerList.array[i]);
+
+			char restoreListName[PG_NAMEDATALEN + 3] = { 0 };
+
+			sformat(restoreListName, sizeof(restoreListName), "- %s", evt->evtname);
+
+			char *filter_evt_sql =
+				"insert or ignore into filter(catoid, oid, restore_list_name, kind) "
+				"values(0, 0, $1, 'event-trigger')";
+
+			if (!catalog_sql_prepare(db, filter_evt_sql, &query))
+			{
+				return false;
+			}
+
+			BindParam params[] = {
+				{ BIND_PARAMETER_TYPE_TEXT, "evtname", 0, restoreListName }
+			};
+
+			if (!catalog_sql_bind(&query, params, 1))
+			{
+				return false;
+			}
+
+			if (!catalog_sql_execute_once(&query))
+			{
+				return false;
+			}
+
+			log_info("Filtering out event trigger \"%s\"", evt->evtname);
+		}
 	}
 
 	/*
@@ -10683,10 +11986,11 @@ catalog_count_summary_done_fetch(SQLiteQuery *query)
 
 /*
  * catalog_count_bytes returns byte totals used by list progress to show
- * transfer volume.  total is the sum of source catalog sizes (s_table_size.bytes);
- * transferred is the sum of summary.bytes for all table rows — done rows
- * hold their final bytesTransmitted, in-progress rows hold the last value
- * flushed by the periodic stats hook (every ~5 s with PID-based jitter).
+ * transfer volume.  total sums the source catalog sizes for selected tables
+ * (s_table joined with s_table_size); transferred is the sum of summary.bytes
+ * for all table rows — done rows hold their final bytesTransmitted,
+ * in-progress rows hold the last value flushed by the periodic stats hook
+ * (every ~5 s with PID-based jitter).
  */
 bool
 catalog_count_bytes(DatabaseCatalog *catalog, CatalogBytesCounts *count)
@@ -10701,7 +12005,8 @@ catalog_count_bytes(DatabaseCatalog *catalog, CatalogBytesCounts *count)
 
 	char *sql =
 		"select "
-		"  coalesce((select sum(bytes) from s_table_size), 0) as total, "
+		"  coalesce((select sum(ts.bytes) from s_table t"
+		"             left join s_table_size ts on ts.oid = t.oid), 0) as total, "
 		"  coalesce((select sum(bytes) from summary"
 		"             where tableoid is not null and done_time_epoch is not null), 0)"
 		"    as done, "

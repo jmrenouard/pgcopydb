@@ -234,6 +234,7 @@ cli_stream_getopts(int argc, char **argv)
 		{ "target", required_argument, NULL, 'T' },
 		{ "dir", required_argument, NULL, 'D' },
 		{ "plugin", required_argument, NULL, 'p' },
+		{ "publication", required_argument, NULL, 1009 },
 		{ "wal2json-numeric-as-string", no_argument, NULL, 'w' },
 		{ "slot-name", required_argument, NULL, 's' },
 		{ "snapshot", required_argument, NULL, 'N' },
@@ -241,6 +242,8 @@ cli_stream_getopts(int argc, char **argv)
 		{ "endpos", required_argument, NULL, 'E' },
 		{ "max-replaydb-size", required_argument, NULL, 1003 },
 		{ "replay-no-op-updates", no_argument, NULL, 1004 },
+		{ "prune-threshold", required_argument, NULL, 1007 },
+		{ "prune-min-age", required_argument, NULL, 1008 },
 		{ "host", required_argument, NULL, 1001 },
 		{ "port", required_argument, NULL, 1002 },
 		{ "dry-run", no_argument, NULL, 1005 },
@@ -346,6 +349,15 @@ cli_stream_getopts(int argc, char **argv)
 				break;
 			}
 
+			case 1009:      /* --publication */
+			{
+				strlcpy(options.slot.publicationName, optarg,
+						sizeof(options.slot.publicationName));
+				options.slot.publicationAutoManaged = false;
+				log_trace("--publication %s", options.slot.publicationName);
+				break;
+			}
+
 			case 'w':
 			{
 				options.slot.wal2jsonNumericAsString = true;
@@ -414,6 +426,44 @@ cli_stream_getopts(int argc, char **argv)
 
 				log_trace("--max-replaydb-size %llu",
 						  (unsigned long long) options.maxReplayDBSize);
+				break;
+			}
+
+			case 1007:      /* --prune-threshold */
+			{
+				if (!cli_parse_bytes_pretty(
+						optarg,
+						&(options.pruneThresholdBytes),
+						(char *) &(options.pruneThresholdPretty),
+						sizeof(options.pruneThresholdPretty)))
+				{
+					log_fatal("Failed to parse --prune-threshold: \"%s\"",
+							  optarg);
+					++errors;
+				}
+
+				log_trace("--prune-threshold %s (%lld)",
+						  options.pruneThresholdPretty,
+						  (long long) options.pruneThresholdBytes);
+				break;
+			}
+
+			case 1008:      /* --prune-min-age */
+			{
+				if (!cli_parse_duration(optarg,
+										&(options.pruneMinAgeSeconds)))
+				{
+					log_fatal("Failed to parse --prune-min-age: \"%s\"",
+							  optarg);
+					++errors;
+				}
+
+				strlcpy(options.pruneMinAgePretty, optarg,
+						sizeof(options.pruneMinAgePretty));
+
+				log_trace("--prune-min-age %s (%d seconds)",
+						  options.pruneMinAgePretty,
+						  options.pruneMinAgeSeconds);
 				break;
 			}
 
@@ -558,6 +608,20 @@ cli_stream_getopts(int argc, char **argv)
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 
+	if (options.pruneThresholdBytes == 0 && options.pruneMinAgeSeconds > 0)
+	{
+		log_warn("--prune-min-age has no effect without --prune-threshold");
+	}
+
+	if (options.pruneThresholdBytes > 0 &&
+		options.pruneMinAgeSeconds == 0 &&
+		options.pruneMinAgePretty[0] == '\0')
+	{
+		options.pruneMinAgeSeconds = 900;
+		strlcpy(options.pruneMinAgePretty, "15m",
+				sizeof(options.pruneMinAgePretty));
+	}
+
 	if (options.slot.wal2jsonNumericAsString &&
 		options.slot.plugin != STREAM_PLUGIN_WAL2JSON)
 	{
@@ -691,7 +755,7 @@ cli_stream_setup(int argc, char **argv)
 						   streamDBoptions.stdOut,
 						   logSQL,
 						   streamDBoptions.replayNoOpUpdates,
-						   NULL,
+						   &(copySpecs.filters),
 						   &(copySpecs.catalogs.target)))
 	{
 		/* errors have already been logged */
@@ -701,6 +765,9 @@ cli_stream_setup(int argc, char **argv)
 	specs.maxReplayDBSize = streamDBoptions.maxReplayDBSize > 0
 							? streamDBoptions.maxReplayDBSize
 							: (1ULL << 30);
+
+	specs.pruneThresholdBytes = streamDBoptions.pruneThresholdBytes;
+	specs.pruneMinAgeSeconds = streamDBoptions.pruneMinAgeSeconds;
 
 	if (!stream_setup_databases(&copySpecs, &specs))
 	{
@@ -1191,6 +1258,25 @@ cli_stream_catchup(int argc, char **argv)
 	}
 
 	/*
+	 * Open the source catalog and load setup information including filters,
+	 * so catchup/apply skips filtered-out tables and respects extensions.
+	 */
+	if (!catalog_open_from_specs(&copySpecs))
+	{
+		/* errors have already been logged */
+		exit(EXIT_CODE_INTERNAL_ERROR);
+	}
+
+	if (!catalog_register_setup_from_specs(&copySpecs))
+	{
+		/* errors have already been logged */
+		exit(EXIT_CODE_INTERNAL_ERROR);
+	}
+
+	(void) catalog_close(&(copySpecs.catalogs.filter));
+	(void) catalog_close(&(copySpecs.catalogs.target));
+
+	/*
 	 * Refrain from logging SQL statements in the apply module, because they
 	 * contain user data. That said, when --trace has been used, bypass that
 	 * privacy feature.
@@ -1213,7 +1299,7 @@ cli_stream_catchup(int argc, char **argv)
 						   streamDBoptions.stdOut,
 						   logSQL,
 						   streamDBoptions.replayNoOpUpdates,
-						   NULL,
+						   &(copySpecs.filters),
 						   &(copySpecs.catalogs.target)))
 	{
 		/* errors have already been logged */
@@ -1223,6 +1309,9 @@ cli_stream_catchup(int argc, char **argv)
 	specs.maxReplayDBSize = streamDBoptions.maxReplayDBSize > 0
 							? streamDBoptions.maxReplayDBSize
 							: (1ULL << 30);
+
+	specs.pruneThresholdBytes = streamDBoptions.pruneThresholdBytes;
+	specs.pruneMinAgeSeconds = streamDBoptions.pruneMinAgeSeconds;
 
 	/*
 	 * First, we need to know enough about the source database system to be
@@ -1305,7 +1394,7 @@ cli_stream_replay(int argc, char **argv)
 						   true, /* stdout */
 						   logSQL,
 						   streamDBoptions.replayNoOpUpdates,
-						   NULL,
+						   &(copySpecs.filters),
 						   &(copySpecs.catalogs.target)))
 	{
 		/* errors have already been logged */
@@ -1315,6 +1404,9 @@ cli_stream_replay(int argc, char **argv)
 	specs.maxReplayDBSize = streamDBoptions.maxReplayDBSize > 0
 							? streamDBoptions.maxReplayDBSize
 							: (1ULL << 30);
+
+	specs.pruneThresholdBytes = streamDBoptions.pruneThresholdBytes;
+	specs.pruneMinAgeSeconds = streamDBoptions.pruneMinAgeSeconds;
 
 	/* optional follow coordinator TCP endpoint (--host/--port or env) */
 	strlcpy(specs.coordHost, streamDBoptions.host, sizeof(specs.coordHost));
@@ -1705,7 +1797,7 @@ cli_stream_apply(int argc, char **argv)
 						   stdoutMode, /* stdOut */
 						   logSQL,
 						   streamDBoptions.replayNoOpUpdates,
-						   NULL,
+						   &(copySpecs.filters),
 						   &(copySpecs.catalogs.target)))
 	{
 		/* errors have already been logged */
@@ -1841,6 +1933,25 @@ stream_start_in_mode(LogicalStreamMode mode)
 	}
 
 	/*
+	 * Open the source catalog and load setup information including filters, so
+	 * transform skips filtered-out tables and apply respects filters.
+	 */
+	if (!catalog_open_from_specs(&copySpecs))
+	{
+		/* errors have already been logged */
+		exit(EXIT_CODE_INTERNAL_ERROR);
+	}
+
+	if (!catalog_register_setup_from_specs(&copySpecs))
+	{
+		/* errors have already been logged */
+		exit(EXIT_CODE_INTERNAL_ERROR);
+	}
+
+	(void) catalog_close(&(copySpecs.catalogs.filter));
+	(void) catalog_close(&(copySpecs.catalogs.target));
+
+	/*
 	 * Refrain from logging SQL statements in the apply module, because they
 	 * contain user data. That said, when --trace has been used, bypass that
 	 * privacy feature.
@@ -1863,7 +1974,7 @@ stream_start_in_mode(LogicalStreamMode mode)
 						   streamDBoptions.stdOut,
 						   logSQL,
 						   streamDBoptions.replayNoOpUpdates,
-						   NULL,
+						   &(copySpecs.filters),
 						   &(copySpecs.catalogs.target)))
 	{
 		/* errors have already been logged */
@@ -1873,6 +1984,9 @@ stream_start_in_mode(LogicalStreamMode mode)
 	specs.maxReplayDBSize = streamDBoptions.maxReplayDBSize > 0
 							? streamDBoptions.maxReplayDBSize
 							: (1ULL << 30);
+
+	specs.pruneThresholdBytes = streamDBoptions.pruneThresholdBytes;
+	specs.pruneMinAgeSeconds = streamDBoptions.pruneMinAgeSeconds;
 
 	switch (specs.mode)
 	{

@@ -24,6 +24,7 @@
 #include "signals.h"
 #include "string_utils.h"
 #include "summary.h"
+#include "target_state.h"
 
 
 static bool copydb_copy_supervisor_add_table_hook(void *ctx, SourceTable *table);
@@ -65,6 +66,8 @@ copydb_copy_all_table_data(CopyDataSpec *specs)
 		/* errors have already been logged */
 		return false;
 	}
+
+	(void) copydb_target_inspect(specs);
 
 	if (!copydb_process_table_data(specs))
 	{
@@ -141,9 +144,18 @@ copydb_process_table_data(CopyDataSpec *specs)
 		}
 
 		/*
-		 * Start as many index worker process as --index-jobs
+		 * Start as many index worker process as --index-jobs.
+		 * When --defer-indexes is used with --follow, skip this step
+		 * entirely; STEP 10 will create all indexes using pgcopydb's
+		 * parallel workers in the parent process.
 		 */
-		if (errors == 0 && !copydb_start_index_supervisor(specs, NULL))
+		if (specs->deferIndexes && specs->follow)
+		{
+			log_info("STEP 6: skipping CREATE INDEX (--defer-indexes)");
+			log_info("STEP 7: skipping constraints (--defer-indexes)");
+			log_info("STEP 8: skipping VACUUM (--defer-indexes)");
+		}
+		else if (errors == 0 && !copydb_start_index_supervisor(specs, NULL))
 		{
 			/* errors have already been logged */
 			++errors;
@@ -153,8 +165,13 @@ copydb_process_table_data(CopyDataSpec *specs)
 		 * Now create as many VACUUM ANALYZE sub-processes as needed, per
 		 * --table-jobs. Could be exposed separately as --vacuumJobs too, but
 		 * that's not been done at this time.
+		 *
+		 * When --defer-indexes is used with --follow, skip VACUUM here:
+		 * the index supervisor (which sends STOP to vacuum workers) is
+		 * not started, so vacuum workers would hang forever.
 		 */
-		if (errors == 0 && !vacuum_start_supervisor(specs, NULL))
+		if (errors == 0 && !(specs->deferIndexes && specs->follow) &&
+			!vacuum_start_supervisor(specs, NULL))
 		{
 			/* errors have already been logged */
 			++errors;
@@ -390,7 +407,7 @@ copydb_copy_supervisor(CopyDataSpec *specs)
 		{
 			(void) copydb_fatal_exit();
 		}
-		else
+		else if (!(specs->deferIndexes && specs->follow))
 		{
 			/* send create index workers a STOP message */
 			if (!copydb_index_workers_send_stop(specs))
@@ -408,6 +425,30 @@ copydb_copy_supervisor(CopyDataSpec *specs)
 		return false;
 	}
 
+	/*
+	 * Signal parent that all snapshot-dependent COPY work is complete.
+	 * The parent polls for this and releases the exported snapshot so
+	 * VACUUM can advance on the source while indexes are still building.
+	 */
+	if (!summary_start_timing(sourceDB, TIMING_SECTION_SNAPSHOT_DONE) ||
+		!summary_stop_timing(sourceDB, TIMING_SECTION_SNAPSHOT_DONE))
+	{
+		log_warn("Failed to write snapshot-done signal from COPY supervisor");
+
+		/* Non-fatal: parent falls back to closing snapshot after clone exits */
+	}
+
+	if (specs->deferIndexes && !specs->follow)
+	{
+		log_info("COPY phase complete, queueing all deferred indexes");
+
+		if (!copydb_queue_all_deferred_indexes(specs))
+		{
+			log_error("Failed to queue deferred indexes");
+			return false;
+		}
+	}
+
 	if (!catalog_close(sourceDB))
 	{
 		/* errors have already been logged */
@@ -417,8 +458,15 @@ copydb_copy_supervisor(CopyDataSpec *specs)
 	/*
 	 * Now that the COPY processes are done, signal this is the end to the
 	 * CREATE INDEX sub-processes by adding the STOP message to
-	 * their queues.
+	 * their queues.  When --defer-indexes --follow, no index workers were
+	 * started so skip this.
 	 */
+	if (specs->deferIndexes && specs->follow)
+	{
+		/* no index workers to stop */
+		return true;
+	}
+
 	if (!copydb_index_workers_send_stop(specs))
 	{
 		/*
@@ -609,33 +657,73 @@ copydb_copy_supervisor_add_table_hook(void *ctx, SourceTable *table)
 		 * Add as many times the table OID as we have partitions, each with
 		 * their own partition number that starts at 1 (not zero).
 		 *
-		 * Before adding the table to be processed by workers, truncate it on
-		 * the target database now, avoiding concurrency issues.
+		 * Before adding the table to be processed by workers, we normally
+		 * TRUNCATE it on the target database to give all per-part workers a
+		 * clean slate (per-part workers do not TRUNCATE themselves).
+		 *
+		 * On --resume, when one or more parts of this table were already
+		 * COPYed successfully in a previous run, their rows live on the
+		 * target and the per-part worker for those parts will skip the COPY.
+		 * Truncating here would discard that good data, so we only TRUNCATE
+		 * when no parts of this table are marked done in the catalog.
+		 * If every part is already done we also skip enqueueing the parts.
 		 */
-		bool granted = false;
+		DatabaseCatalog *sourceDB = &(specs->catalogs.source);
+		CopyTableDataSpec partsDoneSpec = { 0 };
 
-		if (!pgsql_has_table_privilege(dst, table->qname, "TRUNCATE", &granted))
+		partsDoneSpec.sourceTable = table;
+
+		if (!summary_table_count_parts_done(sourceDB, &partsDoneSpec))
 		{
 			/* errors have already been logged */
 			return false;
 		}
 
-		if (granted)
+		if (partsDoneSpec.countPartsDone == 0)
 		{
-			char relkind = '\0';
+			bool granted = false;
 
-			/*
-			 * Best-effort: on lookup failure relkind stays '\0' and we issue
-			 * TRUNCATE ONLY (the original behavior). pgsql_get_table_relkind
-			 * has already logged the underlying error.
-			 */
-			(void) pgsql_get_table_relkind(dst, table->qname, &relkind);
-
-			if (!pgsql_truncate(dst, table->qname, relkind, table->datname))
+			if (!pgsql_has_table_privilege(dst, table->qname,
+										   "TRUNCATE", &granted))
 			{
 				/* errors have already been logged */
 				return false;
 			}
+
+			if (granted)
+			{
+				char relkind = '\0';
+
+				/*
+				 * Best-effort: on lookup failure relkind stays '\0' and we
+				 * issue TRUNCATE ONLY (the original behavior).
+				 * pgsql_get_table_relkind has already logged the underlying
+				 * error.
+				 */
+				(void) pgsql_get_table_relkind(dst, table->qname, &relkind);
+
+				if (!pgsql_truncate(dst, table->qname, relkind, table->datname))
+				{
+					/* errors have already been logged */
+					return false;
+				}
+			}
+		}
+		else if (partsDoneSpec.countPartsDone >= (uint32_t) table->partition.partCount)
+		{
+			log_info("Skipping table %s on resume: "
+					 "all %d parts already done in a previous run",
+					 table->qname,
+					 table->partition.partCount);
+			return true;
+		}
+		else
+		{
+			log_notice("Skipping TRUNCATE of %s on resume: "
+					   "%u of %d parts already done in a previous run",
+					   table->qname,
+					   partsDoneSpec.countPartsDone,
+					   table->partition.partCount);
 		}
 
 		for (int i = 0; i < table->partition.partCount; i++)
@@ -1002,7 +1090,7 @@ copydb_copy_data_by_oid(CopyDataSpec *specs, PGSQL *src, PGSQL *dst,
 		{
 			if (!copydb_copy_table(specs, src, dst, tableSpecs))
 			{
-				/* errors have already been logged */
+				(void) copydb_target_report(specs, dst);
 				return false;
 			}
 		}
@@ -1068,7 +1156,8 @@ copydb_copy_data_by_oid(CopyDataSpec *specs, PGSQL *src, PGSQL *dst,
 
 			if (tableSpecs->sourceTable->indexCount == 0)
 			{
-				if (!specs->skipVacuum)
+				if (!specs->skipVacuum && !specs->deferAnalyze &&
+					!(specs->deferIndexes && specs->follow))
 				{
 					SourceTable *sourceTable = tableSpecs->sourceTable;
 
@@ -1082,12 +1171,15 @@ copydb_copy_data_by_oid(CopyDataSpec *specs, PGSQL *src, PGSQL *dst,
 					}
 				}
 			}
-			else if (!copydb_add_table_indexes(specs, tableSpecs))
+			else if (!specs->deferIndexes)
 			{
-				log_error("Failed to add the indexes for %s, "
-						  "see above for details",
-						  tableSpecs->sourceTable->qname);
-				return false;
+				if (!copydb_add_table_indexes(specs, tableSpecs))
+				{
+					log_error("Failed to add the indexes for %s, "
+							  "see above for details",
+							  tableSpecs->sourceTable->qname);
+					return false;
+				}
 			}
 		}
 	}
@@ -1370,6 +1462,42 @@ typedef struct UpdateCopyStatsContext
 } UpdateCopyStatsContext;
 
 
+static bool
+copydb_reset_copy_connections(CopyDataSpec *specs, PGSQL *src, PGSQL *dst)
+{
+	bool srcIsSnapshot = src == &(specs->sourceSnapshot.pgsql);
+
+	(void) pgsql_finish(src);
+	(void) pgsql_finish(dst);
+
+	if (srcIsSnapshot)
+	{
+		if (!copydb_set_snapshot(specs))
+		{
+			log_error("Failed to re-open the source snapshot \"%s\", "
+					  "see above for details",
+					  specs->sourceSnapshot.snapshot);
+			return false;
+		}
+
+		pgsql_set_copy_retry_policy(&(src->retryPolicy));
+	}
+	else if (pgsql_open_connection(src) == NULL)
+	{
+		return false;
+	}
+
+	if (!pgsql_set_gucs(dst, dstSettings))
+	{
+		log_error("Failed to set our GUC settings on the target connection, "
+				  "see above for details");
+		return false;
+	}
+
+	return true;
+}
+
+
 /*
  * copydb_copy_table implements the sub-process activity to pg_dump |
  * pg_restore the table's data and then create the indexes and the constraints
@@ -1391,64 +1519,80 @@ copydb_copy_table(CopyDataSpec *specs, PGSQL *src, PGSQL *dst,
 	CopyTableSummary *summary = &(tableSpecs->summary);
 	CopyStats stats = { 0 };
 
-	int attempts = 0;
-	int maxAttempts = 5;        /* allow 5 attempts total, 4 retries */
+	/*
+	 * Set longer retry policy on src/dst connections so that
+	 * pgsql_retry_open_connection() uses 5-min timeout with 30s sleep cap
+	 * instead of the default 60s/2s. This lets COPY workers survive source
+	 * outages lasting minutes.
+	 */
+	pgsql_set_copy_retry_policy(&(src->retryPolicy));
+	pgsql_set_copy_retry_policy(&(dst->retryPolicy));
 
-	bool retry = true;
+	/*
+	 * Use a time-budgeted outer retry loop (30 min) instead of a fixed
+	 * attempt count. This pairs with the longer connection retry to let
+	 * COPY workers back off exponentially and keep trying for the full
+	 * outage window.
+	 */
+	ConnectionRetryPolicy outerRetry = { 0 };
+
+	(void) pgsql_set_retry_policy(&outerRetry,
+								  COPY_WORKER_RETRY_TIMEOUT,
+								  -1, /* unbounded attempts */
+								  COPY_WORKER_RETRY_CAP_SLEEP_TIME,
+								  COPY_WORKER_RETRY_BASE_SLEEP_TIME);
+
+	int attempts = 0;
 	bool success = false;
 
-	while (!success && retry)
+	while (!success)
 	{
 		++attempts;
 
-		/* re-init stats between attempts */
-		CopyStats empty = { 0 };
-		stats = empty;
+		bool connected =
+			attempts == 1 ||
+			copydb_reset_copy_connections(specs, src, dst);
 
-		UpdateCopyStatsContext context = {
-			.specs = specs,
-			.tableSpecs = tableSpecs
-		};
-
-		/* ignore previous attempts, we need only one success here */
-		success = pg_copy(src, dst,
-						  &(tableSpecs->copyArgs), &stats,
-						  &context, &copydb_update_copy_stats_hook);
-
-		if (success)
+		if (connected)
 		{
-			/* success, get out of the retry loop */
-			if (attempts > 1)
+			/* re-init stats between attempts */
+			CopyStats empty = { 0 };
+			stats = empty;
+
+			UpdateCopyStatsContext context = {
+				.specs = specs,
+				.tableSpecs = tableSpecs
+			};
+
+			/* ignore previous attempts, we need only one success here */
+			success = pg_copy(src, dst,
+							  &(tableSpecs->copyArgs), &stats,
+							  &context, &copydb_update_copy_stats_hook);
+
+			if (success)
 			{
-				log_info("Table %s COPY succeeded after %d attempts",
-						 tableSpecs->sourceTable->qname,
-						 attempts);
+				/* success, get out of the retry loop */
+				if (attempts > 1)
+				{
+					log_info("Table %s COPY succeeded after %d attempts",
+							 tableSpecs->sourceTable->qname,
+							 attempts);
+				}
+				break;
 			}
+		}
+
+		/* only retry when the source or the target connection is lost */
+		bool isConnectionError =
+			pgsql_state_is_connection_error(src) ||
+			pgsql_state_is_connection_error(dst);
+
+		if (!isConnectionError)
+		{
+			log_error("Failed to copy table %s (non-connection error), "
+					  "not retrying",
+					  tableSpecs->sourceTable->qname);
 			break;
-		}
-
-		/* errors have already been logged */
-		retry =
-			attempts < maxAttempts &&
-
-			/* retry only on Connection Exception errors */
-			(pgsql_state_is_connection_error(src) ||
-			 pgsql_state_is_connection_error(dst));
-
-		if (maxAttempts <= attempts)
-		{
-			log_error("Failed to copy table %s even after %d attempts, "
-					  "see above for details",
-					  tableSpecs->sourceTable->qname,
-					  attempts);
-		}
-		else if (retry)
-		{
-			log_info("Failed to copy table %s (connection exception), "
-					 "retrying in %dms (attempt %d)",
-					 tableSpecs->sourceTable->qname,
-					 POSTGRES_PING_RETRY_CAP_SLEEP_TIME,
-					 attempts);
 		}
 
 		if (asked_to_quit || asked_to_stop || asked_to_stop_fast)
@@ -1456,12 +1600,31 @@ copydb_copy_table(CopyDataSpec *specs, PGSQL *src, PGSQL *dst,
 			break;
 		}
 
-		if (retry)
+		if (pgsql_retry_policy_expired(&outerRetry))
 		{
-			/* sleep a couple seconds then retry */
-			pg_usleep(POSTGRES_PING_RETRY_CAP_SLEEP_TIME * 1000);
+			log_error("Failed to copy table %s after %d attempts "
+					  "over %d minutes, giving up",
+					  tableSpecs->sourceTable->qname,
+					  attempts,
+					  COPY_WORKER_RETRY_TIMEOUT / 60);
+			break;
 		}
+
+		int sleepTimeMs =
+			pgsql_compute_connection_retry_sleep_time(&outerRetry);
+
+		log_warn("Failed to copy table %s (connection exception), "
+				 "retrying in %d ms (attempt %d)",
+				 tableSpecs->sourceTable->qname,
+				 sleepTimeMs,
+				 attempts);
+
+		pg_usleep(sleepTimeMs * 1000);
 	}
+
+	/* restore default retry policy on connections */
+	pgsql_set_interactive_retry_policy(&(src->retryPolicy));
+	pgsql_set_interactive_retry_policy(&(dst->retryPolicy));
 
 	/* publish bytesTransmitted accumulated value to the summary */
 	summary->bytesTransmitted = stats.bytesTransmitted;

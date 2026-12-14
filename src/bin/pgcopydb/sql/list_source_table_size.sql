@@ -11,6 +11,7 @@ SELECT c.oid,
        filters f
 
  WHERE c.relkind = 'r' AND c.relpersistence IN ('p', 'u')
+   AND (c.relpersistence != 'u' OR NOT pg_is_in_recovery())
    AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
    -- table filter: restrict to included tables (or all when NULL)
    AND (f.table_oids IS NULL OR c.oid = ANY(f.table_oids))

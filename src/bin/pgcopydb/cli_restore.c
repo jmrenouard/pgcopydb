@@ -65,8 +65,12 @@ static CommandLine restore_schema_pre_data_command =
 		"  --no-acl             Prevent restoration of access privileges (grant/revoke commands).\n"
 		"  --no-comments        Do not output commands to restore comments\n"
 		"  --no-tablespaces     Do not output commands to select tablespaces\n"
-		"  --skip-extensions    Skip restoring extensions\n" \
-		"  --skip-ext-comments  Skip restoring COMMENT ON EXTENSION\n" \
+		"  --skip-extensions    Skip restoring extensions\n"
+		"  --skip-ext-comments  Skip restoring COMMENT ON EXTENSION\n"
+		"  --skip-collations    Skip restoring collations\n"
+		"  --skip-publications  Skip restoring publications\n"
+		"  --skip-row-security  Skip restoring RLS policies and ENABLE ROW LEVEL SECURITY\n"
+		"  --restore-tolerance  Max ignored pg_restore errors to tolerate (default 10)\n"
 		"  --filters <filename> Use the filters defined in <filename>\n"
 		"  --restart            Allow restarting when temp files exist already\n"
 		"  --resume             Allow resuming operations after a failure\n"
@@ -87,8 +91,12 @@ static CommandLine restore_schema_post_data_command =
 		"  --no-acl             Prevent restoration of access privileges (grant/revoke commands).\n"
 		"  --no-comments        Do not output commands to restore comments\n"
 		"  --no-tablespaces     Do not output commands to select tablespaces\n"
-		"  --skip-extensions    Skip restoring extensions\n" \
-		"  --skip-ext-comments  Skip restoring COMMENT ON EXTENSION\n" \
+		"  --skip-extensions    Skip restoring extensions\n"
+		"  --skip-ext-comments  Skip restoring COMMENT ON EXTENSION\n"
+		"  --skip-collations    Skip restoring collations\n"
+		"  --skip-publications  Skip restoring publications\n"
+		"  --skip-row-security  Skip restoring RLS policies and ENABLE ROW LEVEL SECURITY\n"
+		"  --restore-tolerance  Max ignored pg_restore errors to tolerate (default 10)\n"
 		"  --filters <filename> Use the filters defined in <filename>\n"
 		"  --restart            Allow restarting when temp files exist already\n"
 		"  --resume             Allow resuming operations after a failure\n"
@@ -146,6 +154,10 @@ cli_restore_schema_getopts(int argc, char **argv)
 		{ "skip-extensions", no_argument, NULL, 'e' },
 		{ "skip-ext-comment", no_argument, NULL, 'E' },
 		{ "skip-ext-comments", no_argument, NULL, 'E' },
+		{ "skip-collations", no_argument, NULL, 'l' },
+		{ "skip-publications", no_argument, NULL, 'G' },
+		{ "skip-row-security", no_argument, NULL, 1013 },
+		{ "restore-tolerance", required_argument, NULL, 1009 },
 		{ "restart", no_argument, NULL, 'r' },
 		{ "resume", no_argument, NULL, 'R' },
 		{ "not-consistent", no_argument, NULL, 'C' },
@@ -162,6 +174,8 @@ cli_restore_schema_getopts(int argc, char **argv)
 
 	optind = 0;
 
+	options.restoreOptions.restoreTolerance = DEFAULT_RESTORE_TOLERANCE;
+
 	/* read values from the environment */
 	if (!cli_copydb_getenv(&options))
 	{
@@ -169,7 +183,7 @@ cli_restore_schema_getopts(int argc, char **argv)
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 
-	while ((c = getopt_long(argc, argv, "S:T:D:cOXj:xF:eErRCN:Vvdzqh",
+	while ((c = getopt_long(argc, argv, "S:T:D:cOXj:xF:eElGrRCN:Vvdzqh",
 							long_options, &option_index)) != -1)
 	{
 		switch (c)
@@ -258,7 +272,42 @@ cli_restore_schema_getopts(int argc, char **argv)
 			case 'E':
 			{
 				options.skipCommentOnExtension = true;
-				log_trace("--skip-extensions");
+				log_trace("--skip-ext-comments");
+				break;
+			}
+
+			case 'l':
+			{
+				options.skipCollations = true;
+				log_trace("--skip-collations");
+				break;
+			}
+
+			case 'G':
+			{
+				options.skipPublications = true;
+				log_trace("--skip-publications");
+				break;
+			}
+
+			case 1013:      /* --skip-row-security */
+			{
+				options.skipRowSecurity = true;
+				log_trace("--skip-row-security");
+				break;
+			}
+
+			case 1009:      /* --restore-tolerance */
+			{
+				if (!stringToInt(optarg, &(options.restoreOptions.restoreTolerance)) ||
+					options.restoreOptions.restoreTolerance < 0)
+				{
+					log_fatal("Failed to parse --restore-tolerance count: \"%s\"",
+							  optarg);
+					++errors;
+				}
+				log_trace("--restore-tolerance %d",
+						  options.restoreOptions.restoreTolerance);
 				break;
 			}
 

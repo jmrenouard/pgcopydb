@@ -20,11 +20,15 @@
 #include "signals.h"
 #include "string_utils.h"
 #include "summary.h"
+#include "target_state.h"
 
 
 static bool copydb_add_table_indexes_hook(void *context, SourceIndex *index);
-static bool copydb_create_constraints_hook(void *context, SourceIndex *index);
+static bool copydb_collect_constraint_indexes_hook(void *ctx,
+												   SourceIndex *index);
 static bool copydb_copy_all_indexes_hook(void *ctx, SourceIndex *index);
+static bool copydb_queue_deferred_index_hook(void *ctx, SourceIndex *index);
+static bool copydb_collect_fk_constraints_hook(void *ctx, SourceFKConstraint *fk);
 
 
 /*
@@ -217,6 +221,8 @@ copydb_start_index_workers(CopyDataSpec *specs)
 {
 	log_info("STEP 6: starting %d CREATE INDEX processes", specs->indexJobs);
 	log_info("STEP 7: constraints are built by the CREATE INDEX processes");
+
+	(void) copydb_target_inspect(specs);
 
 	for (int i = 0; i < specs->indexJobs; i++)
 	{
@@ -428,24 +434,26 @@ copydb_index_worker(CopyDataSpec *specs)
 							   stats.msg_qnum > 0;
 				}
 
+				if (!ok)
+				{
+					++errors;
+
+					(void) copydb_target_report(useSpecs, useDst);
+
+					log_error("Failed to create index with oid %u, "
+							  "see above for details",
+							  oid);
+				}
+
 				if (!moreWork)
 				{
 					(void) pgsql_finish(useDst);
 				}
 
-				if (!ok)
+				if (!ok && specs->failFast)
 				{
-					++errors;
-
-					log_error("Failed to create index with oid %u, "
-							  "see above for details",
-							  oid);
-
-					if (specs->failFast)
-					{
-						(void) multidb_index_context_close_all(&idxCtx);
-						return false;
-					}
+					(void) multidb_index_context_close_all(&idxCtx);
+					return false;
 				}
 				break;
 			}
@@ -587,7 +595,7 @@ copydb_create_index_by_oid(CopyDataSpec *specs, PGSQL *dst, uint32_t indexOid)
 			return false;
 		}
 
-		if (!specs->skipVacuum)
+		if (!specs->skipVacuum && !specs->deferAnalyze)
 		{
 			if (!vacuum_add_table(specs, table->oid, table->datname))
 			{
@@ -856,8 +864,15 @@ copydb_copy_all_indexes(CopyDataSpec *specs)
 			 (long long) count.indexes,
 			 specs->indexJobs);
 
-	/* first start index workers that feed from the indexQueue */
-	if (!copydb_start_index_supervisor(specs, NULL))
+	/*
+	 * Start the index supervisor. When --defer-indexes --follow, track the
+	 * supervisor PID so we can wait specifically for it without accidentally
+	 * reaping the follow process via waitpid(-1).
+	 */
+	pid_t supervisorPID = 0;
+	bool trackPID = specs->deferIndexes && specs->follow;
+
+	if (!copydb_start_index_supervisor(specs, trackPID ? &supervisorPID : NULL))
 	{
 		/* errors have already been logged */
 		return false;
@@ -877,7 +892,21 @@ copydb_copy_all_indexes(CopyDataSpec *specs)
 		return false;
 	}
 
-	if (!copydb_wait_for_subprocesses(specs->failFast))
+	/*
+	 * When --defer-indexes --follow, use targeted waitpid for the supervisor
+	 * only. The follow process (PID C) is also a child and must not be reaped
+	 * here -- it needs to keep running until CDC apply completes.
+	 */
+	if (trackPID)
+	{
+		if (!copydb_wait_for_pid(supervisorPID))
+		{
+			log_error("Index supervisor exited with error status, "
+					  "see above for details");
+			return false;
+		}
+	}
+	else if (!copydb_wait_for_subprocesses(specs->failFast))
 	{
 		log_error("Some sub-processes have exited with error status, "
 				  "see above for details");
@@ -906,6 +935,63 @@ copydb_copy_all_indexes_hook(void *ctx, SourceIndex *index)
 	if (!queue_send(&(specs->indexQueue), &mesg))
 	{
 		/* errors have already been logged */
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * copydb_queue_deferred_index_hook is an iterator callback function used
+ * when --defer-indexes is set to queue all indexes after COPY completes.
+ */
+static bool
+copydb_queue_deferred_index_hook(void *ctx, SourceIndex *index)
+{
+	CopyDataSpec *specs = (CopyDataSpec *) ctx;
+
+	QMessage mesg = {
+		.type = QMSG_TYPE_INDEXOID,
+		.data.tp.oid = index->indexOid
+	};
+
+	log_trace("Queueing deferred index %s [%u]",
+			  index->indexQname, index->indexOid);
+
+	if (!queue_send(&(specs->indexQueue), &mesg))
+	{
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * copydb_queue_all_deferred_indexes queues all indexes for building after
+ * the COPY phase has completed. Used when --defer-indexes is set.
+ */
+bool
+copydb_queue_all_deferred_indexes(CopyDataSpec *specs)
+{
+	DatabaseCatalog *sourceDB = &(specs->catalogs.source);
+	CatalogCounts count = { 0 };
+
+	if (!catalog_count_objects(sourceDB, &count))
+	{
+		log_error("Failed to count indexes in our catalogs");
+		return false;
+	}
+
+	log_info("Queueing %lld deferred indexes",
+			 (long long) count.indexes);
+
+	if (!catalog_iter_s_index(sourceDB,
+							  specs,
+							  &copydb_queue_deferred_index_hook))
+	{
+		log_error("Failed to queue deferred indexes");
 		return false;
 	}
 
@@ -1220,20 +1306,88 @@ copydb_prepare_create_constraint_command(CopyIndexSpec *indexSpecs)
 }
 
 
-typedef struct CreateConstraintsContext
+/*
+ * copydb_collect_constraint_indexes_hook is an iterator callback function that
+ * collects indexes attached to constraints into a SourceIndexArray for later
+ * processing outside the catalog semaphore.
+ */
+static bool
+copydb_collect_constraint_indexes_hook(void *ctx, SourceIndex *index)
 {
-	CopyDataSpec *specs;
-	PGSQL *dst;
-} CreateConstraintsContext;
+	SourceIndexArray *indexArray = (SourceIndexArray *) ctx;
+
+	/* some indexes are not attached to a constraint at all */
+	if (index->constraintOid == 0 ||
+		IS_EMPTY_STRING_BUFFER(index->constraintName))
+	{
+		return true;
+	}
+
+	/* grow the array if needed */
+	if (indexArray->count >= indexArray->capacity)
+	{
+		int newCap = indexArray->capacity == 0 ? 8 : indexArray->capacity * 2;
+		SourceIndex *newArray =
+			(SourceIndex *) realloc(indexArray->array,
+									newCap * sizeof(SourceIndex));
+
+		if (newArray == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+
+		indexArray->array = newArray;
+		indexArray->capacity = newCap;
+	}
+
+	/* copy the SourceIndex struct into the array */
+	indexArray->array[indexArray->count] = *index;
+
+	if (index->indexDef != NULL)
+	{
+		indexArray->array[indexArray->count].indexDef = strdup(index->indexDef);
+
+		if (indexArray->array[indexArray->count].indexDef == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+	}
+
+	if (index->constraintDef != NULL)
+	{
+		indexArray->array[indexArray->count].constraintDef =
+			strdup(index->constraintDef);
+
+		if (indexArray->array[indexArray->count].constraintDef == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+	}
+
+	indexArray->count++;
+
+	return true;
+}
+
 
 /*
  * copydb_create_constraints loops over the index definitions for a given table
  * and creates all the associated constraints, one after the other.
+ *
+ * We use a collect-then-execute pattern here: first we iterate over the source
+ * catalog (which holds the catalog semaphore) and collect constraint indexes
+ * into an in-memory array. Then, after the iterator returns and the semaphore
+ * is released, we create each constraint. This avoids holding the catalog
+ * semaphore during potentially long-running ALTER TABLE ... ADD CONSTRAINT
+ * commands on the target database, which would block all other workers.
  */
 bool
 copydb_create_constraints(CopyDataSpec *specs, PGSQL *dst, SourceTable *table)
 {
-	int errors = 0;
+	bool success = true;
 
 	/*
 	 * Postgres doesn't implement ALTER TABLE ... ADD CONSTRAINT ... IF NOT
@@ -1261,6 +1415,7 @@ copydb_create_constraints(CopyDataSpec *specs, PGSQL *dst, SourceTable *table)
 	{
 		log_error("Failed to count indexes for table %s in our target catalog",
 				  targetTable->qname);
+		free(targetTable);
 		return false;
 	}
 
@@ -1283,142 +1438,616 @@ copydb_create_constraints(CopyDataSpec *specs, PGSQL *dst, SourceTable *table)
 				  table->qname);
 	}
 
+	free(targetTable);
 
 	/*
-	 * Now iterate over the source database catalog list of indexes attached to
-	 * the current table, and install indexes/constraints on that same table on
-	 * the target database, skipping constraints that already exists on the
-	 * target catalog.
+	 * Phase 1: Collect constraint indexes while holding the catalog semaphore.
+	 *
+	 * The catalog_iter_s_index_table() function acquires the source catalog
+	 * semaphore for the duration of the iteration. We only do fast in-memory
+	 * copies here so the semaphore is held briefly.
 	 */
 	DatabaseCatalog *sourceDB = &(specs->catalogs.source);
 
-	CreateConstraintsContext context = {
-		.specs = specs,
-		.dst = dst
-	};
+	SourceIndexArray indexArray = { 0, 0, NULL };
 
 	if (!catalog_iter_s_index_table(sourceDB,
 									table->nspname,
 									table->relname,
-									&context,
-									&copydb_create_constraints_hook))
+									&indexArray,
+									&copydb_collect_constraint_indexes_hook))
 	{
 		/* errors have already been logged */
+		for (int i = 0; i < indexArray.count; i++)
+		{
+			free(indexArray.array[i].indexDef);
+			free(indexArray.array[i].constraintDef);
+		}
+		free(indexArray.array);
 		return false;
 	}
 
-	return errors == 0;
+	/*
+	 * Phase 2: Create constraints without holding the catalog semaphore.
+	 *
+	 * Now iterate over the collected array and run ALTER TABLE ... ADD
+	 * CONSTRAINT on the target database. These commands may be slow (e.g.
+	 * EXCLUDE USING gist on a large table), but other workers can freely
+	 * access the source catalog while we wait.
+	 */
+	for (int i = 0; i < indexArray.count; i++)
+	{
+		SourceIndex *index = &(indexArray.array[i]);
+
+		CopyIndexSpec indexSpecs = { .sourceIndex = index };
+		CopyIndexSummary *indexSummary = &(indexSpecs.summary);
+
+		if (!copydb_prepare_create_constraint_command(&indexSpecs))
+		{
+			log_warn("Failed to prepare SQL command to create "
+					 "constraint \"%s\"",
+					 index->constraintName);
+			success = false;
+			break;
+		}
+
+		/*
+		 * Idempotency guard: if this constraint already has a done_time in the
+		 * summary, a previous pass created it, so skip it rather than running
+		 * ALTER TABLE ADD CONSTRAINT again (which fails with "index ... is
+		 * already associated with a constraint"). Look up into a throwaway
+		 * spec so the command just prepared into indexSpecs is preserved.
+		 */
+		CopyIndexSpec doneCheck = { .sourceIndex = index };
+
+		if (!summary_lookup_constraint(sourceDB, &doneCheck))
+		{
+			/* errors have already been logged */
+			success = false;
+			break;
+		}
+
+		if (doneCheck.summary.doneTime > 0)
+		{
+			log_debug("Skipping constraint %s: already created (done at %lld)",
+					  index->constraintName,
+					  (long long) doneCheck.summary.doneTime);
+			continue;
+		}
+
+		if (!summary_add_constraint(sourceDB, &indexSpecs))
+		{
+			/* errors have already been logged */
+			success = false;
+			break;
+		}
+
+		/* skip constraints that already exist on the target database */
+		SourceIndex *targetIndex =
+			(SourceIndex *) calloc(1, sizeof(SourceIndex));
+
+		if (targetIndex == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			success = false;
+			break;
+		}
+
+		if (!catalog_lookup_s_index_by_name(targetDB,
+											index->indexNamespace,
+											index->indexRelname,
+											targetIndex))
+		{
+			/* errors have already been logged */
+			free(targetIndex);
+			success = false;
+			break;
+		}
+
+		bool foundConstraintOnTarget =
+			streq(index->constraintName, targetIndex->constraintName);
+
+		free(targetIndex);
+
+		if (!foundConstraintOnTarget)
+		{
+			if (specs->datname[0] != '\0')
+			{
+				log_notice("%s: %s", specs->datname, indexSummary->command);
+			}
+			else
+			{
+				log_notice("%s", indexSummary->command);
+			}
+
+			/*
+			 * Constraints are built by the CREATE INDEX worker process that
+			 * is the last one to finish an index for a given table. We do not
+			 * have to care about concurrency here: no semaphore locking.
+			 */
+			if (!pgsql_execute(dst, indexSummary->command))
+			{
+				if (strcmp(dst->sqlstate, STR_ERRCODE_DUPLICATE_OBJECT) == 0 ||
+					strcmp(dst->sqlstate, STR_ERRCODE_DUPLICATE_COLUMN) == 0)
+				{
+					/*
+					 * The constraint or object already exists on target,
+					 * treat it as already created.
+					 */
+					log_notice("Constraint \"%s\" on %s already exists on "
+							   "target, skipping",
+							   index->constraintName,
+							   index->tableQname);
+					memset(dst->sqlstate, 0, sizeof(dst->sqlstate));
+				}
+				else
+				{
+					/* errors have already been logged */
+					success = false;
+					break;
+				}
+			}
+		}
+
+		if (!summary_finish_constraint(sourceDB, &indexSpecs))
+		{
+			/* errors have already been logged */
+			success = false;
+			break;
+		}
+
+		if (!summary_increment_timing(sourceDB,
+									  TIMING_SECTION_ALTER_TABLE,
+									  1, /* count */
+									  0, /* bytes */
+									  indexSpecs.summary.durationMs))
+		{
+			/* errors have already been logged */
+			success = false;
+			break;
+		}
+	}
+
+	for (int i = 0; i < indexArray.count; i++)
+	{
+		free(indexArray.array[i].indexDef);
+		free(indexArray.array[i].constraintDef);
+	}
+	free(indexArray.array);
+
+	return success;
 }
 
 
 /*
- * copydb_create_constraints_hook is an iterator callback function.
+ * copydb_collect_fk_constraints_hook is an iterator callback that collects
+ * FK constraints into a SourceFKConstraintArray for later processing.
  */
 static bool
-copydb_create_constraints_hook(void *ctx, SourceIndex *index)
+copydb_collect_fk_constraints_hook(void *ctx, SourceFKConstraint *fk)
 {
-	CreateConstraintsContext *context = (CreateConstraintsContext *) ctx;
-	CopyDataSpec *specs = context->specs;
+	SourceFKConstraintArray *fkArray = (SourceFKConstraintArray *) ctx;
 
-	DatabaseCatalog *sourceDB = &(specs->catalogs.source);
-	DatabaseCatalog *targetDB = &(specs->catalogs.target);
-
-	/* some indexes are not attached to a constraint at all */
-	if (index->constraintOid == 0 ||
-		IS_EMPTY_STRING_BUFFER(index->constraintName))
+	/* grow the array if needed */
+	if (fkArray->count >= fkArray->capacity)
 	{
-		return true;
-	}
+		int newCap = fkArray->capacity == 0 ? 8 : fkArray->capacity * 2;
+		SourceFKConstraint *newArray =
+			(SourceFKConstraint *) realloc(fkArray->array,
+										   newCap * sizeof(SourceFKConstraint));
 
-	CopyIndexSpec indexSpecs = { .sourceIndex = index };
-	CopyIndexSummary *indexSummary = &(indexSpecs.summary);
-
-	if (!copydb_prepare_create_constraint_command(&indexSpecs))
-	{
-		log_warn("Failed to prepare SQL command to create constraint \"%s\"",
-				 index->constraintName);
-		return false;
-	}
-
-	if (!summary_lookup_constraint(sourceDB, &indexSpecs))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
-	if (indexSummary->doneTime > 0)
-	{
-		log_debug("Skipping constraint %s: already created (done at %lld)",
-				  index->constraintName,
-				  (long long) indexSummary->doneTime);
-		return true;
-	}
-
-	if (!summary_add_constraint(sourceDB, &indexSpecs))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
-	/* skip constraints that already exist on the target database */
-	SourceIndex *targetIndex = (SourceIndex *) calloc(1, sizeof(SourceIndex));
-
-	if (targetIndex == NULL)
-	{
-		log_error(ALLOCATION_FAILED_ERROR);
-		return false;
-	}
-
-	if (!catalog_lookup_s_index_by_name(targetDB,
-										index->indexNamespace,
-										index->indexRelname,
-										targetIndex))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
-	bool foundConstraintOnTarget =
-		streq(index->constraintName, targetIndex->constraintName);
-
-	if (!foundConstraintOnTarget)
-	{
-		if (specs->datname[0] != '\0')
+		if (newArray == NULL)
 		{
-			log_notice("%s: %s", specs->datname, indexSummary->command);
-		}
-		else
-		{
-			log_notice("%s", indexSummary->command);
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
 		}
 
-		/*
-		 * Constraints are built by the CREATE INDEX worker process that is
-		 * the last one to finish an index for a given table. We do not
-		 * have to care about concurrency here: no semaphore locking.
-		 */
-		if (!pgsql_execute(context->dst, indexSummary->command))
+		fkArray->array = newArray;
+		fkArray->capacity = newCap;
+	}
+
+	/* copy the struct (constraintDef pointer needs to be strdup'd) */
+	fkArray->array[fkArray->count] = *fk;
+
+	if (fk->constraintDef != NULL)
+	{
+		fkArray->array[fkArray->count].constraintDef = strdup(fk->constraintDef);
+
+		if (fkArray->array[fkArray->count].constraintDef == NULL)
 		{
-			/* errors have already been logged */
+			log_error(ALLOCATION_FAILED_ERROR);
 			return false;
 		}
 	}
 
-	if (!summary_finish_constraint(sourceDB, &indexSpecs))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
-	if (!summary_increment_timing(sourceDB,
-								  TIMING_SECTION_ALTER_TABLE,
-								  1, /* count */
-								  0, /* bytes */
-								  indexSpecs.summary.durationMs))
-	{
-		/* errors have already been logged */
-		return false;
-	}
+	fkArray->count++;
 
 	return true;
+}
+
+
+/*
+ * copydb_create_fk_constraints creates all FK constraints that were fetched
+ * from the source catalog. For each constraint:
+ *
+ *  1. Try: ALTER TABLE <table> ADD CONSTRAINT <name> <def>
+ *  2. On SQLSTATE 23503: retry with NOT VALID appended.
+ *  3. Record result in summary catalog.
+ *
+ * FK constraints are handled separately from pg_restore to allow per-constraint
+ * error handling and automatic NOT VALID retry.
+ */
+bool
+copydb_create_fk_constraints(CopyDataSpec *specs)
+{
+	DatabaseCatalog *sourceDB = &(specs->catalogs.source);
+
+	/*
+	 * Phase 1: Collect FK constraints while holding the catalog semaphore.
+	 */
+	SourceFKConstraintArray fkArray = { 0, 0, NULL };
+
+	if (!catalog_iter_s_fk_constraint(sourceDB,
+									  &fkArray,
+									  &copydb_collect_fk_constraints_hook))
+	{
+		/* errors have already been logged */
+		for (int i = 0; i < fkArray.count; i++)
+		{
+			free(fkArray.array[i].constraintDef);
+		}
+		free(fkArray.array);
+		return false;
+	}
+
+	if (fkArray.count == 0)
+	{
+		log_info("No FK constraints to create");
+		return true;
+	}
+
+	log_info("Creating %d FK constraints", fkArray.count);
+
+	/*
+	 * Phase 2: Create FK constraints on the target.
+	 */
+	PGSQL dst = { 0 };
+
+	if (!pgsql_init(&dst, specs->connStrings.target_pguri, PGSQL_CONN_TARGET))
+	{
+		log_error("Failed to initialize connection to target database");
+		for (int i = 0; i < fkArray.count; i++)
+		{
+			free(fkArray.array[i].constraintDef);
+		}
+		free(fkArray.array);
+		return false;
+	}
+
+	bool success = true;
+	int notValidCount = 0;
+	int sourceNotValidCount = 0;
+	int deferredNotValidCount = 0;
+	int skippedCount = 0;
+	int partitionedSkipCount = 0;
+
+	for (int i = 0; i < fkArray.count; i++)
+	{
+		SourceFKConstraint *fk = &(fkArray.array[i]);
+
+		/*
+		 * Resume support: check if this FK constraint has already been
+		 * processed in a previous run.
+		 */
+		bool alreadyDone = false;
+
+		if (!summary_lookup_fk_constraint(sourceDB, fk->oid, &alreadyDone))
+		{
+			/* errors have already been logged */
+			success = false;
+			break;
+		}
+
+		if (alreadyDone)
+		{
+			log_notice("Skipping already processed FK constraint \"%s\" on %s",
+					   fk->conname, fk->tableQname);
+			continue;
+		}
+
+		/*
+		 * Decide whether this constraint should be created as NOT VALID.
+		 */
+		bool notValid = false;
+		bool appendNotValid = false;
+
+		if (!fk->convalidated)
+		{
+			log_notice("FK constraint \"%s\" on %s is NOT VALID on source, "
+					   "creating as NOT VALID on target",
+					   fk->conname, fk->tableQname);
+			notValid = true;
+			sourceNotValidCount++;
+		}
+		else if (specs->deferValidateFKs)
+		{
+			log_notice("Deferring FK validation (--defer-validate-fks): "
+					   "creating FK constraint \"%s\" on %s as NOT VALID "
+					   "on target",
+					   fk->conname, fk->tableQname);
+			notValid = true;
+			appendNotValid = true;
+			deferredNotValidCount++;
+		}
+
+		/*
+		 * Build the ALTER TABLE ADD CONSTRAINT command.
+		 */
+		PQExpBuffer cmd = createPQExpBuffer();
+
+		appendPQExpBuffer(cmd,
+						  "ALTER TABLE %s ADD CONSTRAINT %s %s",
+						  fk->tableQname,
+						  fk->conname,
+						  fk->constraintDef);
+
+		if (fk->condeferrable)
+		{
+			appendPQExpBufferStr(cmd, " DEFERRABLE");
+
+			if (fk->condeferred)
+			{
+				appendPQExpBufferStr(cmd, " INITIALLY DEFERRED");
+			}
+		}
+
+		/*
+		 * Source-NOT-VALID constraints already carry NOT VALID inside
+		 * constraintDef (from pg_get_constraintdef), so only append it here
+		 * when the source was validated and we are deferring validation.
+		 */
+		if (appendNotValid)
+		{
+			appendPQExpBufferStr(cmd, " NOT VALID");
+		}
+
+		if (PQExpBufferBroken(cmd))
+		{
+			log_error("Failed to create query for FK constraint \"%s\": "
+					  "out of memory", fk->conname);
+			destroyPQExpBuffer(cmd);
+			success = false;
+			break;
+		}
+
+		/* record the start of this constraint creation */
+		if (!summary_add_fk_constraint(sourceDB, fk, cmd->data))
+		{
+			/* errors have already been logged */
+			destroyPQExpBuffer(cmd);
+			success = false;
+			break;
+		}
+
+		instr_time startTime;
+		INSTR_TIME_SET_CURRENT(startTime);
+
+		log_notice("Creating FK constraint: %s", cmd->data);
+
+		if (!pgsql_execute(&dst, cmd->data))
+		{
+			/*
+			 * Check if the failure is due to a foreign key violation
+			 * (SQLSTATE 23503). If so, retry with NOT VALID -- but only if
+			 * the command did not already include NOT VALID, since in that
+			 * case a 23503 cannot come from the validation scan and a retry
+			 * would not help.
+			 */
+			if (strcmp(dst.sqlstate,
+					   STR_ERRCODE_FOREIGN_KEY_VIOLATION) == 0 && !notValid)
+			{
+				log_warn("FK constraint \"%s\" on %s has pre-existing data "
+						 "violations, retrying with NOT VALID",
+						 fk->conname, fk->tableQname);
+
+				/* rebuild the command with NOT VALID */
+				resetPQExpBuffer(cmd);
+
+				appendPQExpBuffer(cmd,
+								  "ALTER TABLE %s ADD CONSTRAINT %s %s",
+								  fk->tableQname,
+								  fk->conname,
+								  fk->constraintDef);
+
+				if (fk->condeferrable)
+				{
+					appendPQExpBufferStr(cmd, " DEFERRABLE");
+
+					if (fk->condeferred)
+					{
+						appendPQExpBufferStr(cmd, " INITIALLY DEFERRED");
+					}
+				}
+
+				appendPQExpBufferStr(cmd, " NOT VALID");
+
+				/* clear the error state for retry */
+				memset(dst.sqlstate, 0, sizeof(dst.sqlstate));
+
+				if (!pgsql_execute(&dst, cmd->data))
+				{
+					log_error("Failed to create FK constraint \"%s\" on %s "
+							  "even with NOT VALID",
+							  fk->conname, fk->tableQname);
+					destroyPQExpBuffer(cmd);
+					success = false;
+					break;
+				}
+
+				notValid = true;
+				notValidCount++;
+
+				log_warn("FK constraint \"%s\" on %s created as NOT VALID "
+						 "due to pre-existing data violations",
+						 fk->conname, fk->tableQname);
+			}
+			else if (strcmp(dst.sqlstate,
+							STR_ERRCODE_DUPLICATE_OBJECT) == 0)
+			{
+				/*
+				 * The constraint already exists on the target, likely
+				 * because it was defined inline in CREATE TABLE and
+				 * created during the pre-data pg_restore phase.
+				 */
+				log_notice("FK constraint \"%s\" on %s already exists "
+						   "on target, skipping",
+						   fk->conname, fk->tableQname);
+				memset(dst.sqlstate, 0, sizeof(dst.sqlstate));
+			}
+			else if (strcmp(dst.sqlstate,
+							STR_ERRCODE_INVALID_SCHEMA_NAME) == 0 ||
+					 strcmp(dst.sqlstate,
+							STR_ERRCODE_UNDEFINED_TABLE) == 0)
+			{
+				/*
+				 * The referenced table or schema does not exist on the
+				 * target, likely because it was filtered out. Skip this
+				 * FK constraint gracefully.
+				 */
+				log_notice("Skipping FK constraint \"%s\" on %s: "
+						   "referenced table or schema does not exist "
+						   "on target (likely filtered out)",
+						   fk->conname, fk->tableQname);
+				skippedCount++;
+				memset(dst.sqlstate, 0, sizeof(dst.sqlstate));
+			}
+			else if (strcmp(dst.sqlstate,
+							STR_ERRCODE_INVALID_FOREIGN_KEY) == 0)
+			{
+				/*
+				 * There is no unique/PK constraint on the target matching the
+				 * referenced columns (SQLSTATE 42830).
+				 */
+				log_warn("Skipping FK constraint \"%s\" on %s: no matching "
+						 "unique or primary key constraint exists on the "
+						 "referenced table on target (likely filtered out)",
+						 fk->conname, fk->tableQname);
+				skippedCount++;
+				memset(dst.sqlstate, 0, sizeof(dst.sqlstate));
+			}
+			else if (specs->deferValidateFKs && appendNotValid &&
+					 strcmp(dst.sqlstate,
+							STR_ERRCODE_WRONG_OBJECT_TYPE) == 0)
+			{
+				/*
+				 * PostgreSQL does not support NOT VALID foreign keys declared
+				 * on a partitioned table itself (SQLSTATE 42809).
+				 */
+				log_warn("Skipping parent-level FK constraint \"%s\" on "
+						 "partitioned table %s: PostgreSQL cannot create it as "
+						 "NOT VALID, and --defer-validate-fks must not trigger a "
+						 "validation scan. Per-partition FK constraints are "
+						 "still created directly where the source defines them; "
+						 "reconcile the parent-level constraint manually after "
+						 "the migration if you need it",
+						 fk->conname, fk->tableQname);
+				partitionedSkipCount++;
+
+				/* it was counted as deferred at decision time; it isn't */
+				deferredNotValidCount--;
+				memset(dst.sqlstate, 0, sizeof(dst.sqlstate));
+			}
+			else
+			{
+				log_error("Failed to create FK constraint \"%s\" on %s",
+						  fk->conname, fk->tableQname);
+				destroyPQExpBuffer(cmd);
+				success = false;
+				break;
+			}
+		}
+
+		destroyPQExpBuffer(cmd);
+
+		/* compute duration */
+		instr_time duration;
+		INSTR_TIME_SET_CURRENT(duration);
+		INSTR_TIME_SUBTRACT(duration, startTime);
+		uint64_t durationMs = INSTR_TIME_GET_MILLISEC(duration);
+
+		if (!summary_finish_fk_constraint(sourceDB, fk, durationMs, notValid))
+		{
+			/* errors have already been logged */
+			success = false;
+			break;
+		}
+
+		if (!summary_increment_timing(sourceDB,
+									  TIMING_SECTION_ALTER_TABLE,
+									  1,    /* count */
+									  0,    /* bytes */
+									  durationMs))
+		{
+			/* errors have already been logged */
+			success = false;
+			break;
+		}
+	}
+
+	if (sourceNotValidCount > 0)
+	{
+		log_notice("%d FK constraint(s) were already NOT VALID on the "
+				   "source database and created as NOT VALID on target",
+				   sourceNotValidCount);
+	}
+
+	if (notValidCount > 0)
+	{
+		log_warn("%d FK constraint(s) created as NOT VALID due to "
+				 "pre-existing data violations on the source database",
+				 notValidCount);
+	}
+
+	if (deferredNotValidCount > 0)
+	{
+		log_warn("%d FK constraint(s) created as NOT VALID because "
+				 "--defer-validate-fks was used; validate them manually "
+				 "with ALTER TABLE ... VALIDATE CONSTRAINT once the "
+				 "migration is complete",
+				 deferredNotValidCount);
+	}
+
+	if (skippedCount > 0)
+	{
+		log_warn("%d FK constraint(s) were skipped because their referenced "
+				 "table, schema, or unique/primary key constraint does not "
+				 "exist on the target (see warnings above); they were NOT "
+				 "created and must be reconciled manually if needed",
+				 skippedCount);
+	}
+
+	if (partitionedSkipCount > 0)
+	{
+		log_warn("%d parent-level FK constraint(s) on partitioned tables were "
+				 "not created as NOT VALID (PostgreSQL limitation), so as not "
+				 "to block the transition into CDC with a validation scan. "
+				 "Per-partition constraints are created where present; "
+				 "reconcile the parent-level constraints manually after the "
+				 "migration if you need them",
+				 partitionedSkipCount);
+	}
+
+	/* cleanup */
+	for (int i = 0; i < fkArray.count; i++)
+	{
+		if (fkArray.array[i].constraintDef != NULL)
+		{
+			free(fkArray.array[i].constraintDef);
+		}
+	}
+
+	free(fkArray.array);
+	(void) pgsql_finish(&dst);
+
+	return success;
 }

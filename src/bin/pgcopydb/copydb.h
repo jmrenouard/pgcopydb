@@ -201,6 +201,7 @@ typedef struct PreviousRunState
 	bool schemaDumpIsDone;
 	bool schemaPreDataHasBeenRestored;
 	bool schemaPostDataHasBeenRestored;
+	bool deferredIndexesBuilt;
 
 	bool tableCopyIsDone;
 	bool indexCopyIsDone;
@@ -296,10 +297,16 @@ typedef struct CopyDataSpec
 	bool skipExtensions;
 	bool skipCommentOnExtension;
 	bool skipCollations;
+	bool skipPublications;
+	bool skipRowSecurity;
 	bool skipVacuum;
 	bool skipAnalyze;
 	bool skipDBproperties;
 	bool skipCtidSplit;
+	bool skipXidCheck;
+	bool deferIndexes;
+	bool deferAnalyze;
+	bool deferValidateFKs;
 	bool noRolesPasswords;
 	bool useCopyBinary;
 
@@ -353,6 +360,8 @@ typedef struct CopyDataSpec
 	bool hasDBCreatePrivilege;
 	bool hasDBTempPrivilege;
 
+	char targetStartTime[BUFSIZE];
+
 	Catalogs catalogs;
 } CopyDataSpec;
 
@@ -396,6 +405,7 @@ bool copydb_export_snapshot(TransactionSnapshot *snapshot);
 
 bool copydb_fatal_exit(void);
 bool copydb_wait_for_subprocesses(bool failFast);
+bool copydb_wait_for_pid(pid_t pid);
 
 bool copydb_register_sysv_semaphore(SysVResArray *array, Semaphore *semaphore);
 bool copydb_register_sysv_queue(SysVResArray *array, Queue *queue);
@@ -419,6 +429,9 @@ bool copydb_prepare_snapshot(CopyDataSpec *copySpecs);
 bool copydb_should_export_snapshot(CopyDataSpec *copySpecs);
 bool copydb_set_snapshot(CopyDataSpec *copySpecs);
 bool copydb_close_snapshot(CopyDataSpec *copySpecs);
+
+bool snapshot_prepare_publication(CopyDataSpec *copySpecs,
+								  ReplicationSlot *slot);
 
 bool copydb_create_logical_replication_slot(CopyDataSpec *copySpecs,
 											const char *logrep_pguri,
@@ -457,6 +470,7 @@ bool copydb_table_indexes_are_done(CopyDataSpec *specs,
 								   bool *constraintsAreBeingBuilt);
 
 bool copydb_copy_all_indexes(CopyDataSpec *specs);
+bool copydb_queue_all_deferred_indexes(CopyDataSpec *specs);
 
 bool copydb_create_index(CopyDataSpec *specs,
 						 PGSQL *dst,
@@ -475,6 +489,7 @@ bool copydb_prepare_create_index_command(CopyIndexSpec *indexSpecs,
 bool copydb_prepare_create_constraint_command(CopyIndexSpec *indexSpecs);
 
 bool copydb_create_constraints(CopyDataSpec *spec, PGSQL *dst, SourceTable *table);
+bool copydb_create_fk_constraints(CopyDataSpec *specs);
 
 /* dump_restore.c */
 bool copydb_dump_source_schema(CopyDataSpec *specs, const char *snapshot);
@@ -496,6 +511,7 @@ bool copydb_prepare_sequence_specs(CopyDataSpec *specs, PGSQL *pgsql, bool reset
 
 /* copydb_schema.c */
 bool copydb_fetch_schema_and_prepare_specs(CopyDataSpec *specs);
+bool copydb_resume_reset_part_election(CopyDataSpec *specs);
 bool copydb_objectid_is_filtered_out(CopyDataSpec *specs,
 									 ArchiveContentItem *item);
 bool copydb_matview_refresh_is_filtered_out(CopyDataSpec *specs,
@@ -718,6 +734,14 @@ bool summary_add_constraint(DatabaseCatalog *catalog,
 
 bool summary_finish_constraint(DatabaseCatalog *catalog,
 							   CopyIndexSpec *indexSpecs);
+
+bool summary_lookup_fk_constraint(DatabaseCatalog *catalog, uint32_t conoid,
+								  bool *done);
+bool summary_add_fk_constraint(DatabaseCatalog *catalog,
+							   SourceFKConstraint *fk, const char *command);
+bool summary_finish_fk_constraint(DatabaseCatalog *catalog,
+								  SourceFKConstraint *fk,
+								  uint64_t durationMs, bool notValid);
 
 bool summary_lookup_extension(DatabaseCatalog *catalog,
 							  CopyExtensionSummary *extSummary);

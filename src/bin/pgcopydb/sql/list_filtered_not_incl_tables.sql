@@ -51,6 +51,7 @@ SELECT c.oid,
   ) AS pkeys ON true
 
  WHERE c.relkind IN ('r', 'p', 'm') AND c.relpersistence IN ('p', 'u')
+   AND (c.relpersistence != 'u' OR NOT pg_is_in_recovery())
    AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
    AND n.nspname !~ 'pgcopydb'
    -- keep tables NOT matching any include-only-table entry

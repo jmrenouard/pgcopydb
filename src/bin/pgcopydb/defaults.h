@@ -91,6 +91,11 @@
 #define PGCOPYDB_SKIP_CTID_SPLIT "PGCOPYDB_SKIP_CTID_SPLIT"
 #define PGCOPYDB_USE_COPY_BINARY "PGCOPYDB_USE_COPY_BINARY"
 #define PGCOPYDB_REPLAY_NO_OP_UPDATES "PGCOPYDB_REPLAY_NO_OP_UPDATES"
+#define PGCOPYDB_SKIP_XID_CHECK "PGCOPYDB_SKIP_XID_CHECK"
+#define PGCOPYDB_RESTORE_TOLERANCE "PGCOPYDB_RESTORE_TOLERANCE"
+#define PGCOPYDB_DEFER_INDEXES "PGCOPYDB_DEFER_INDEXES"
+#define PGCOPYDB_DEFER_ANALYZE "PGCOPYDB_DEFER_ANALYZE"
+#define PGCOPYDB_DEFER_VALIDATE_FKS "PGCOPYDB_DEFER_VALIDATE_FKS"
 
 /* default values for the command line options */
 #define DEFAULT_TABLE_JOBS 4
@@ -98,6 +103,7 @@
 #define DEFAULT_RESTORE_JOBS 0
 #define DEFAULT_LARGE_OBJECTS_JOBS 4
 #define DEFAULT_SPLIT_TABLES_LARGER_THAN 0 /* no COPY partitioning by default */
+#define DEFAULT_RESTORE_TOLERANCE 10
 
 #define POSTGRES_CONNECT_TIMEOUT "10"
 
@@ -117,6 +123,16 @@
 #define POSTGRES_PING_RETRY_TIMEOUT 60               /* seconds */
 #define POSTGRES_PING_RETRY_CAP_SLEEP_TIME (2 * 1000) /* milliseconds */
 #define POSTGRES_PING_RETRY_BASE_SLEEP_TIME 5         /* milliseconds */
+
+/* COPY worker connection retry: 5 min per reconnect attempt, 30s cap between pings */
+#define COPY_WORKER_PING_RETRY_TIMEOUT 300                /* seconds */
+#define COPY_WORKER_PING_RETRY_CAP_SLEEP_TIME (30 * 1000) /* milliseconds */
+#define COPY_WORKER_PING_RETRY_BASE_SLEEP_TIME 500        /* milliseconds */
+
+/* COPY worker outer retry: 30 min total budget, 5 min cap between COPY attempts */
+#define COPY_WORKER_RETRY_TIMEOUT (30 * 60)               /* seconds */
+#define COPY_WORKER_RETRY_CAP_SLEEP_TIME (5 * 60 * 1000)  /* milliseconds */
+#define COPY_WORKER_RETRY_BASE_SLEEP_TIME (2 * 1000)      /* milliseconds */
 
 #define POSTGRES_PORT 5432
 

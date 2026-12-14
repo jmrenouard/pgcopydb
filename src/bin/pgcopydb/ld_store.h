@@ -59,6 +59,9 @@ typedef struct ReplayDBStmt
 
 bool ld_store_open_outputdb(StreamSpecs *specs);
 bool ld_store_open_replaydb(StreamSpecs *specs);
+void ld_store_replaydb_filename_from_outputdb(const char *outputFile,
+											  char *replayFile,
+											  size_t replayFileSize);
 
 bool ld_store_set_first_cdc_filename(StreamSpecs *specs);
 bool ld_store_set_current_cdc_filename(StreamSpecs *specs);

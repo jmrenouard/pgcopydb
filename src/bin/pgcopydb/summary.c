@@ -99,10 +99,22 @@ TopLevelTiming topLevelTimingArray[] = {
 		.jobsMask = TIMING_LOBJECTS_JOBS
 	},
 	{
+		.section = TIMING_SECTION_INDEXES_BUILT,
+		.label = "Indexes Built",
+		.conn = "target",
+		.jobsMask = TIMING_INDEX_JOBS
+	},
+	{
 		.section = TIMING_SECTION_FINALIZE_SCHEMA,
 		.label = "Finalize Schema",
 		.conn = "both",
 		.jobsMask = TIMING_RESTORE_JOBS
+	},
+	{
+		.section = TIMING_SECTION_SNAPSHOT_DONE,
+		.label = "Snapshot Done",
+		.conn = "source",
+		.jobsMask = TIMING_SINGLE_JOB
 	},
 	{
 		.section = TIMING_SECTION_TOTAL,
@@ -941,7 +953,7 @@ summary_add_vacuum(DatabaseCatalog *catalog, CopyTableDataSpec *tableSpecs)
 	}
 
 	char *sql =
-		"insert into vacuum_summary(pid, tableoid, start_time_epoch)"
+		"insert or replace into vacuum_summary(pid, tableoid, start_time_epoch)"
 		"values($1, $2, $3)";
 
 	if (!semaphore_lock(&(catalog->sema)))
@@ -1921,6 +1933,209 @@ summary_finish_extension(DatabaseCatalog *catalog,
 	}
 
 	/* now execute the query, which does not return any row */
+	if (!catalog_sql_execute_once(&query))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+
+	return true;
+}
+
+
+/*
+ * summary_lookup_fk_constraint looks up an FK constraint in the
+ * fk_constraint_summary table to check if it has already been processed.
+ */
+bool
+summary_lookup_fk_constraint(DatabaseCatalog *catalog, uint32_t conoid,
+							 bool *done)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: summary_lookup_fk_constraint: db is NULL");
+		return false;
+	}
+
+	*done = false;
+
+	char *sql =
+		"  select done_time_epoch "
+		"    from fk_constraint_summary "
+		"   where conoid = $1";
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "conoid", conoid, NULL }
+	};
+
+	int count = sizeof(params) / sizeof(params[0]);
+
+	if (!catalog_sql_bind(&query, params, count))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	int rc = catalog_sql_step(&query);
+
+	if (rc == SQLITE_ROW)
+	{
+		int64_t doneTime = sqlite3_column_int64(query.ppStmt, 0);
+		*done = doneTime > 0;
+	}
+
+	if (!catalog_sql_finalize(&query))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+
+	return true;
+}
+
+
+/*
+ * summary_add_fk_constraint inserts a new FK constraint summary entry to track
+ * the start of FK constraint creation.
+ */
+bool
+summary_add_fk_constraint(DatabaseCatalog *catalog, SourceFKConstraint *fk,
+						  const char *command)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: summary_add_fk_constraint: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"insert or replace into fk_constraint_summary"
+		"(pid, conoid, start_time_epoch, command)"
+		"values($1, $2, $3, $4)";
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "pid", getpid(), NULL },
+		{ BIND_PARAMETER_TYPE_INT64, "conoid", fk->oid, NULL },
+		{ BIND_PARAMETER_TYPE_INT64, "start_time_epoch", time(NULL), NULL },
+		{ BIND_PARAMETER_TYPE_TEXT, "command", 0, (char *) command }
+	};
+
+	int count = sizeof(params) / sizeof(params[0]);
+
+	if (!catalog_sql_bind(&query, params, count))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	if (!catalog_sql_execute_once(&query))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	(void) semaphore_unlock(&(catalog->sema));
+
+	return true;
+}
+
+
+/*
+ * summary_finish_fk_constraint updates the FK constraint summary with
+ * completion time and whether it was created as NOT VALID.
+ */
+bool
+summary_finish_fk_constraint(DatabaseCatalog *catalog, SourceFKConstraint *fk,
+							 uint64_t durationMs, bool notValid)
+{
+	sqlite3 *db = catalog->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: summary_finish_fk_constraint: db is NULL");
+		return false;
+	}
+
+	char *sql =
+		"update fk_constraint_summary "
+		"   set done_time_epoch = $1, duration = $2, not_valid = $3 "
+		" where pid = $4 and conoid = $5";
+
+	if (!semaphore_lock(&(catalog->sema)))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "done_time_epoch", time(NULL), NULL },
+		{ BIND_PARAMETER_TYPE_INT64, "duration", durationMs, NULL },
+		{ BIND_PARAMETER_TYPE_INT, "not_valid", notValid ? 1 : 0, NULL },
+		{ BIND_PARAMETER_TYPE_INT64, "pid", getpid(), NULL },
+		{ BIND_PARAMETER_TYPE_INT64, "conoid", fk->oid, NULL }
+	};
+
+	int count = sizeof(params) / sizeof(params[0]);
+
+	if (!catalog_sql_bind(&query, params, count))
+	{
+		/* errors have already been logged */
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
 	if (!catalog_sql_execute_once(&query))
 	{
 		/* errors have already been logged */
@@ -3953,4 +4168,208 @@ TopLevelTimingConcurrency(Summary *summary, TopLevelTiming *timing)
 	}
 
 	return concurrency;
+}
+
+
+/*
+ * summary_print_failure_report prints a summary when migration fails,
+ * showing which phases completed and resource counts.
+ */
+bool
+summary_print_failure_report(CopyDataSpec *specs)
+{
+	DatabaseCatalog *sourceDB = &(specs->catalogs.source);
+	sqlite3 *db = sourceDB->db;
+
+	if (db == NULL)
+	{
+		log_error("BUG: summary_print_failure_report: db is NULL");
+		return false;
+	}
+
+	CatalogCounts totalCounts = { 0 };
+
+	if (!catalog_count_objects(sourceDB, &totalCounts))
+	{
+		log_error("Failed to count catalog objects");
+		return false;
+	}
+
+	char *sql =
+		"select "
+		"  (select count(distinct tableoid) from summary "
+		"   where done_time_epoch is not null and tableoid is not null) as tables_done, "
+		"  (select count(*) from summary "
+		"   where done_time_epoch is not null and indexoid is not null) as indexes_done, "
+		"  (select count(*) from summary "
+		"   where done_time_epoch is not null and conoid is not null) as constraints_done";
+
+	SQLiteQuery query = { 0 };
+
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		log_error("Failed to prepare summary query");
+		return false;
+	}
+
+	int rc = catalog_sql_step(&query);
+
+	if (rc != SQLITE_ROW)
+	{
+		log_error("Failed to query summary counts");
+		(void) catalog_sql_finalize(&query);
+		return false;
+	}
+
+	uint64_t tablesDone = sqlite3_column_int64(query.ppStmt, 0);
+	uint64_t indexesDone = sqlite3_column_int64(query.ppStmt, 1);
+	uint64_t constraintsDone = sqlite3_column_int64(query.ppStmt, 2);
+
+	(void) catalog_sql_finalize(&query);
+
+	fformat(stdout, "\n");
+	fformat(stdout, "Migration Failed\n");
+	fformat(stdout, "================\n\n");
+
+	TimingIterator *iter = (TimingIterator *) calloc(1, sizeof(TimingIterator));
+
+	if (iter == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	iter->catalog = sourceDB;
+
+	if (!semaphore_lock(&(sourceDB->sema)))
+	{
+		free(iter);
+		return false;
+	}
+
+	if (!summary_iter_timing_init(iter))
+	{
+		(void) semaphore_unlock(&(sourceDB->sema));
+		free(iter);
+		return false;
+	}
+
+	bool foundFailure = false;
+	TimingSection failedSection = TIMING_SECTION_UNKNOWN;
+
+	fformat(stdout, "Completed Phases:\n");
+
+	for (;;)
+	{
+		if (!summary_iter_timing_next(iter))
+		{
+			(void) semaphore_unlock(&(sourceDB->sema));
+			free(iter);
+			return false;
+		}
+
+		TopLevelTiming *timing = iter->timing;
+
+		if (timing == NULL)
+		{
+			break;
+		}
+
+		if (timing->section == TIMING_SECTION_UNKNOWN ||
+			timing->section == TIMING_SECTION_TOTAL ||
+			timing->section == TIMING_SECTION_TOTAL_DATA)
+		{
+			continue;
+		}
+
+		if (timing->doneTime > 0)
+		{
+			char duration[INTERVAL_MAXLEN] = { 0 };
+
+			IntervalToString(timing->durationMs, duration, sizeof(duration));
+			fformat(stdout, "  * %s - %s\n", timing->label, duration);
+		}
+		else if (timing->startTime > 0 && !foundFailure)
+		{
+			foundFailure = true;
+			failedSection = timing->section;
+		}
+	}
+
+	if (!summary_iter_timing_finish(iter))
+	{
+		(void) semaphore_unlock(&(sourceDB->sema));
+		free(iter);
+		return false;
+	}
+
+	(void) semaphore_unlock(&(sourceDB->sema));
+	free(iter);
+
+	fformat(stdout, "\n");
+
+	if (foundFailure && failedSection != TIMING_SECTION_UNKNOWN)
+	{
+		TopLevelTiming *failedTiming = &topLevelTimingArray[failedSection];
+
+		fformat(stdout, "Failed at: %s\n", failedTiming->label);
+
+		switch (failedSection)
+		{
+			case TIMING_SECTION_COPY_DATA:
+			{
+				fformat(stdout, "  Progress: %lld/%lld tables copied\n",
+						(long long) tablesDone,
+						(long long) totalCounts.tables);
+				break;
+			}
+
+			case TIMING_SECTION_CREATE_INDEX:
+			{
+				fformat(stdout, "  Progress: %lld/%lld indexes created\n",
+						(long long) indexesDone,
+						(long long) totalCounts.indexes);
+				break;
+			}
+
+			case TIMING_SECTION_ALTER_TABLE:
+			{
+				fformat(stdout, "  Progress: %lld/%lld constraints created\n",
+						(long long) constraintsDone,
+						(long long) totalCounts.constraints);
+				break;
+			}
+
+			default:
+			{
+				break;
+			}
+		}
+	}
+	else
+	{
+		fformat(stdout, "Failed before any phase completed\n");
+	}
+
+	fformat(stdout, "\n");
+	fformat(stdout, "Resource Summary:\n");
+	fformat(stdout, "  Tables:      %lld/%lld\n",
+			(long long) tablesDone,
+			(long long) totalCounts.tables);
+	fformat(stdout, "  Indexes:     %lld/%lld\n",
+			(long long) indexesDone,
+			(long long) totalCounts.indexes);
+	fformat(stdout, "  Constraints: %lld/%lld\n",
+			(long long) constraintsDone,
+			(long long) totalCounts.constraints);
+	fformat(stdout, "  Sequences:   %lld found\n",
+			(long long) totalCounts.sequences);
+	fformat(stdout, "  Views:       %lld found\n",
+			(long long) totalCounts.views);
+	fformat(stdout, "  Triggers:    %lld found\n",
+			(long long) totalCounts.triggers);
+	fformat(stdout, "\n");
+	fformat(stdout, "To resume, use: pgcopydb clone --resume\n\n");
+
+	return true;
 }

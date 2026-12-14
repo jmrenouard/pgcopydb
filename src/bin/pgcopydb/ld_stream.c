@@ -125,7 +125,7 @@ stream_init_specs(StreamSpecs *specs,
 		{
 			KeyVal options = {
 				/* we ignore the last keyword and value if the option is not set */
-				.count = specs->slot.wal2jsonNumericAsString ? 7 : 6,
+				.count = specs->slot.wal2jsonNumericAsString ? 8 : 7,
 				.keywords = {
 					"format-version",
 					"include-xids",
@@ -133,6 +133,7 @@ stream_init_specs(StreamSpecs *specs,
 					"include-transaction",
 					"include-types",
 					"filter-tables",
+					"add-msg-prefixes",
 					"numeric-data-types-as-string"
 				},
 				.values = {
@@ -142,6 +143,7 @@ stream_init_specs(StreamSpecs *specs,
 					"true",
 					"true",
 					"pgcopydb.*",
+					"pgcopydb",
 					"true"
 				}
 			};
@@ -311,8 +313,15 @@ stream_init_specs(StreamSpecs *specs,
 		.pid = -1
 	};
 
+	FollowSubProcess prune = {
+		.name = "prune",
+		.command = &follow_start_prune,
+		.pid = -1
+	};
+
 	specs->prefetch = prefetch;
 	specs->catchup = catchup;
+	specs->prune = prune;
 
 	/*
 	 * In replay mode, the receive and apply processes communicate via a Unix
@@ -602,8 +611,54 @@ stream_init_context(StreamSpecs *specs)
 	privateContext->sourceDB = specs->sourceDB;
 	privateContext->outputDB = specs->outputDB;
 	privateContext->replayDB = specs->replayDB;
+	privateContext->filters = &(specs->filters);
 
 	return true;
+}
+
+
+/*
+ * stream_check_timeline verifies that the source server's timeline matches the
+ * previously recorded timeline in tlifile, preventing silent WAL mismatch after
+ * promotion or point-in-time recovery.
+ */
+static bool
+stream_check_timeline(StreamSpecs *specs, uint32_t timeline)
+{
+	if (!file_exists(specs->paths.tlifile))
+	{
+		return true;
+	}
+
+	char *contents = NULL;
+	long size = 0L;
+
+	if (!read_file(specs->paths.tlifile, &contents, &size))
+	{
+		return false;
+	}
+
+	uint32_t previous = 0;
+
+	if (!stringToUInt(contents, &previous))
+	{
+		log_error("Failed to parse timeline \"%s\" from \"%s\"",
+				  contents, specs->paths.tlifile);
+		return false;
+	}
+
+	if (previous == timeline)
+	{
+		return true;
+	}
+
+	log_error("Source timeline changed from %u to %u", previous, timeline);
+	log_error("The source was promoted or restored to an earlier point in time");
+	log_error("Changes already applied to the target may not exist on the "
+			  "timeline the source follows now");
+	log_error("Compare the source and the target, then start a new migration");
+
+	return false;
 }
 
 
@@ -616,6 +671,20 @@ bool
 stream_init_timeline(StreamSpecs *specs, LogicalStreamClient *stream)
 {
 	DatabaseCatalog *sourceDB = specs->sourceDB;
+
+	if (!stream_check_timeline(specs, stream->system.timeline))
+	{
+		return false;
+	}
+
+	char tli[INTSTRING_MAX_DIGITS] = { 0 };
+	int bytes = sformat(tli, sizeof(tli), "%d", stream->system.timeline);
+
+	if (!write_file(tli, bytes, specs->paths.tlifile))
+	{
+		/* errors have already been logged */
+		return false;
+	}
 
 	if (!parse_timeline_history_file(stream->system.timelineHistoryFilename,
 									 sourceDB,
@@ -687,11 +756,12 @@ startLogicalStreaming(StreamSpecs *specs)
 
 	/*
 	 * In case of being disconnected or other transient errors, reconnect and
-	 * continue streaming.
+	 * continue streaming. Uses exponential backoff up to a 10-minute total
+	 * window; permissions errors bail out immediately.
 	 */
 	bool retry = true;
-	uint64_t retries = 0;
-	uint64_t waterMarkLSN = InvalidXLogRecPtr;
+	int reconnectAttempt = 0;
+	time_t reconnectWindowStart = 0;
 
 	while (retry)
 	{
@@ -721,71 +791,144 @@ startLogicalStreaming(StreamSpecs *specs)
 
 		if (!pgsql_start_replication(&stream))
 		{
-			/* errors have already been logged */
-			return false;
-		}
+			if (pgsql_is_permissions_error(&stream.pgsql))
+			{
+				log_error("Source connection failed with authorization error; "
+						  "manual intervention required");
+				return false;
+			}
 
-		if (!stream_init_timeline(specs, &stream))
-		{
-			/* errors have already been logged */
-			return false;
-		}
-
-		/* ignore errors, try again unless asked to stop */
-		bool cleanExit = pgsql_stream_logical(&stream, &context);
-
-		if ((cleanExit && context.endpos != InvalidXLogRecPtr) ||
-			context.stopRequested ||
-			asked_to_stop || asked_to_stop_fast || asked_to_quit)
-		{
-			retry = false;
-		}
-
-		if (cleanExit && context.endpos != InvalidXLogRecPtr)
-		{
-			log_info("Streamed up to write_lsn %X/%X, flush_lsn %X/%X, stopping: "
-					 "endpos is %X/%X",
-					 LSN_FORMAT_ARGS(context.tracking->written_lsn),
-					 LSN_FORMAT_ARGS(context.tracking->flushed_lsn),
-					 LSN_FORMAT_ARGS(context.endpos));
-		}
-		else if (cleanExit && context.endpos == InvalidXLogRecPtr)
-		{
-			log_info("Streamed up to write_lsn %X/%X, flush_lsn %X/%X, "
-					 "reconnecting in 1s ",
-					 LSN_FORMAT_ARGS(context.tracking->written_lsn),
-					 LSN_FORMAT_ARGS(context.tracking->flushed_lsn));
-		}
-		else if (retries > 0 &&
-				 context.tracking->written_lsn == waterMarkLSN)
-		{
-			log_warn("Streaming got interrupted at %X/%X, and did not make "
-					 "any progress from previous attempt, stopping now",
-					 LSN_FORMAT_ARGS(context.tracking->written_lsn));
-
-			return false;
-		}
-		else if (retry)
-		{
-			log_warn("Streaming got interrupted at %X/%X, reconnecting in 1s",
-					 LSN_FORMAT_ARGS(context.tracking->written_lsn));
+			/* connection failure: skip streaming, go straight to backoff */
 		}
 		else
 		{
-			log_warn("Streaming got interrupted at %X/%X",
-					 LSN_FORMAT_ARGS(context.tracking->written_lsn));
+			if (!stream_init_timeline(specs, &stream))
+			{
+				/* errors have already been logged */
+				return false;
+			}
+
+			XLogRecPtr attemptStartLSN = specs->startpos;
+
+			/* stream until clean exit, signal, or connection failure */
+			bool cleanExit = pgsql_stream_logical(&stream, &context);
+
+			if ((cleanExit && context.endpos != InvalidXLogRecPtr) ||
+				context.stopRequested ||
+				asked_to_stop || asked_to_stop_fast || asked_to_quit)
+			{
+				retry = false;
+			}
+
+			if (cleanExit && context.endpos != InvalidXLogRecPtr)
+			{
+				log_info("Streamed up to write_lsn %X/%X, flush_lsn %X/%X, stopping: "
+						 "endpos is %X/%X",
+						 LSN_FORMAT_ARGS(context.tracking->written_lsn),
+						 LSN_FORMAT_ARGS(context.tracking->flushed_lsn),
+						 LSN_FORMAT_ARGS(context.endpos));
+			}
+			else if (cleanExit && context.endpos == InvalidXLogRecPtr)
+			{
+				log_info("Streamed up to write_lsn %X/%X, flush_lsn %X/%X, "
+						 "reconnecting",
+						 LSN_FORMAT_ARGS(context.tracking->written_lsn),
+						 LSN_FORMAT_ARGS(context.tracking->flushed_lsn));
+			}
+			else if (privateContext->pipelineBroken)
+			{
+				if (context.endpos != InvalidXLogRecPtr &&
+					context.tracking != NULL &&
+					context.endpos <= context.tracking->written_lsn)
+				{
+					log_info("Downstream pipeline reached endpos %X/%X; "
+							 "receive stopping cleanly at %X/%X",
+							 LSN_FORMAT_ARGS(context.endpos),
+							 LSN_FORMAT_ARGS(context.tracking->written_lsn));
+
+					retry = false;
+				}
+				else
+				{
+					log_error("Downstream pipeline process has exited, "
+							  "stopping at %X/%X",
+							  LSN_FORMAT_ARGS(context.tracking->written_lsn));
+
+					return false;
+				}
+			}
+			else if (!retry)
+			{
+				log_warn("Streaming got interrupted at %X/%X",
+						 LSN_FORMAT_ARGS(context.tracking->written_lsn));
+			}
+
+			/* if we are going to retry, we need to rollback the last txn */
+			context.onRetry = retry;
+
+			if (!retry)
+			{
+				break;
+			}
+
+			if (context.tracking != NULL &&
+				context.tracking->written_lsn > attemptStartLSN)
+			{
+				reconnectWindowStart = 0;
+				reconnectAttempt = 0;
+			}
+
+			if (context.tracking != NULL &&
+				context.tracking->written_lsn != InvalidXLogRecPtr)
+			{
+				specs->startpos = context.tracking->written_lsn;
+			}
 		}
 
-		/* if we are going to retry, we need to rollback the last txn */
-		context.onRetry = retry;
+		/* reconnect backoff */
+		time_t now = time(NULL);
 
-		/* sleep for one entire second before retrying */
-		if (retry)
+		if (reconnectWindowStart == 0)
 		{
-			++retries;
-			waterMarkLSN = context.tracking->written_lsn;
+			reconnectWindowStart = now;
+		}
 
-			(void) pg_usleep(1 * 1000 * 1000); /* 1s */
+		int elapsed = (int) (now - reconnectWindowStart);
+
+		if (elapsed >= STREAM_RECONNECT_MAX_TOTAL_SECS)
+		{
+			log_error("Failed to reconnect to source after %d minutes, giving up",
+					  STREAM_RECONNECT_MAX_TOTAL_SECS / 60);
+			return false;
+		}
+
+		int shift = reconnectAttempt < 16 ? reconnectAttempt : 16;
+		int sleepSecs = STREAM_RECONNECT_BASE_SLEEP_SECS * (1 << shift);
+
+		if (sleepSecs > STREAM_RECONNECT_MAX_SLEEP_SECS)
+		{
+			sleepSecs = STREAM_RECONNECT_MAX_SLEEP_SECS;
+		}
+
+		log_warn("Source connection lost at %X/%X, reconnecting in %ds "
+				 "(attempt %d, %ds/%ds elapsed)",
+				 LSN_FORMAT_ARGS(context.tracking != NULL
+								 ? context.tracking->written_lsn
+								 : specs->startpos),
+				 sleepSecs,
+				 reconnectAttempt + 1,
+				 elapsed,
+				 STREAM_RECONNECT_MAX_TOTAL_SECS);
+
+		++reconnectAttempt;
+
+		for (int s = 0; s < sleepSecs; s++)
+		{
+			if (asked_to_stop || asked_to_stop_fast || asked_to_quit)
+			{
+				return false;
+			}
+			pg_usleep(1000 * 1000);
 		}
 	}
 
@@ -1733,7 +1876,22 @@ stream_sync_sentinel(LogicalStreamContext *context)
 	}
 
 	context->endpos = sentinel.endpos;
-	context->tracking->applied_lsn = sentinel.replay_lsn;
+
+	/*
+	 * When apply has not started yet (sentinel.apply is false and replay_lsn
+	 * is zero or at startpos), report flushed_lsn as applied_lsn so source
+	 * pg_stat_replication reflects prefetch progress during long index builds.
+	 */
+	if (!privateContext->apply &&
+		(sentinel.replay_lsn == InvalidXLogRecPtr ||
+		 sentinel.replay_lsn == privateContext->startpos))
+	{
+		context->tracking->applied_lsn = context->tracking->flushed_lsn;
+	}
+	else
+	{
+		context->tracking->applied_lsn = sentinel.replay_lsn;
+	}
 
 	/*
 	 * The flushed position reported to the source is the one streamFlush sets:
@@ -2422,32 +2580,52 @@ stream_cleanup_databases(CopyDataSpec *copySpecs, char *slotName, char *origin)
 	}
 
 	/*
-	 * If we auto-created a pgoutput publication, drop it now.
-	 * Read the slot metadata from the source catalog to find the name.
+	 * On a read-only standby we cannot execute DDL statements, so skip
+	 * dropping the publication and pgcopydb schema.
 	 */
-	ReplicationSlot slot = { 0 };
-	if (catalog_read_replication_slot(&(copySpecs->catalogs.source), &slot))
+	bool sourceIsReadOnly = false;
+
+	if (!pgsql_is_in_recovery(&src, &sourceIsReadOnly))
 	{
-		if (slot.publicationAutoManaged &&
-			!IS_EMPTY_STRING_BUFFER(slot.publicationName))
-		{
-			PGSQL pubconn = { 0 };
-			if (pgsql_init(&pubconn,
-						   copySpecs->connStrings.source_pguri,
-						   PGSQL_CONN_SOURCE))
-			{
-				(void) pgsql_drop_publication(&pubconn, slot.publicationName);
-				(void) pgsql_finish(&pubconn);
-			}
-		}
+		log_error("Failed to check if source is in recovery");
+		pgsql_finish(&src);
+		return false;
 	}
 
-	log_info("Removing schema pgcopydb and its objects");
-
-	if (!pgsql_execute(&src, "drop schema if exists pgcopydb cascade"))
+	if (sourceIsReadOnly)
 	{
-		/* errors have already been logged */
-		return false;
+		log_info("Skipping DROP SCHEMA pgcopydb on read-only standby");
+	}
+	else
+	{
+		/*
+		 * If we auto-created a pgoutput publication, drop it now.
+		 * Read the slot metadata from the source catalog to find the name.
+		 */
+		ReplicationSlot slot = { 0 };
+		if (catalog_read_replication_slot(&(copySpecs->catalogs.source), &slot))
+		{
+			if (slot.publicationAutoManaged &&
+				!IS_EMPTY_STRING_BUFFER(slot.publicationName))
+			{
+				PGSQL pubconn = { 0 };
+				if (pgsql_init(&pubconn,
+							   copySpecs->connStrings.source_pguri,
+							   PGSQL_CONN_SOURCE))
+				{
+					(void) pgsql_drop_publication(&pubconn, slot.publicationName);
+					(void) pgsql_finish(&pubconn);
+				}
+			}
+		}
+
+		log_info("Removing schema pgcopydb and its objects");
+
+		if (!pgsql_execute(&src, "drop schema if exists pgcopydb cascade"))
+		{
+			/* errors have already been logged */
+			return false;
+		}
 	}
 
 	if (!pgsql_commit(&src))

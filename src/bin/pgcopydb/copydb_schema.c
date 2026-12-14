@@ -192,6 +192,35 @@ copydb_fetch_schema_and_prepare_specs(CopyDataSpec *specs)
 
 
 /*
+ * copydb_resume_reset_part_election clears the per-run "who finished last"
+ * election tables (s_table_parts_done, s_table_indexes_done) so that a
+ * --resume run holds a fresh election among live workers to re-drive
+ * index/constraint creation for split tables.
+ */
+bool
+copydb_resume_reset_part_election(CopyDataSpec *specs)
+{
+	DatabaseCatalog *sourceDB = &(specs->catalogs.source);
+
+	log_notice("Resetting stale part/index election state for --resume");
+
+	if (!catalog_execute(sourceDB, "delete from s_table_parts_done"))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	if (!catalog_execute(sourceDB, "delete from s_table_indexes_done"))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
  * copydb_fetch_source_catalog_setup initializes our local catalog cache and
  * checks the setup and cache state.
  */
@@ -412,6 +441,12 @@ copydb_fetch_previous_run_state(CopyDataSpec *specs)
 		log_notice("Large Objects have been copied to the target instance");
 	}
 
+	if (topLevelTimingArray[TIMING_SECTION_INDEXES_BUILT].doneTime > 0)
+	{
+		specs->runState.deferredIndexesBuilt = true;
+		log_notice("Deferred indexes have been built on the target instance");
+	}
+
 	if (topLevelTimingArray[TIMING_SECTION_FINALIZE_SCHEMA].doneTime > 0)
 	{
 		specs->runState.schemaPostDataHasBeenRestored = true;
@@ -536,11 +571,43 @@ copydb_fetch_source_schema(CopyDataSpec *specs, PGSQL *src)
 		}
 	}
 
+	/* fetch the list of views and triggers for visibility and tracking */
+	if ((specs->section == DATA_SECTION_ALL ||
+		 specs->section == DATA_SECTION_SCHEMA) &&
+		!sourceDB->sections[DATA_SECTION_SCHEMA].fetched)
+	{
+		TopLevelTiming timing = {
+			.label = CopyDataSectionToString(DATA_SECTION_SCHEMA)
+		};
+
+		(void) catalog_start_timing(&timing);
+
+		if (!schema_list_views(src, &(specs->filters), sourceDB))
+		{
+			log_info("Failed to list views, continuing without view tracking");
+		}
+
+		if (!schema_list_triggers(src, &(specs->filters), sourceDB))
+		{
+			log_info("Failed to list triggers, continuing without trigger tracking");
+		}
+
+		(void) catalog_stop_timing(&timing);
+
+		if (!catalog_register_section(sourceDB, &timing))
+		{
+			/* errors have already been logged */
+			(void) semaphore_unlock(&(sourceDB->sema));
+			return false;
+		}
+	}
+
 	/*
 	 * Fetch namespaces first: the table query uses namespace OIDs from
 	 * s_namespace to restrict which schemas are scanned.
 	 */
 	if ((specs->section == DATA_SECTION_ALL ||
+		 specs->section == DATA_SECTION_SCHEMA ||
 		 specs->section == DATA_SECTION_NAMESPACES ||
 		 specs->section == DATA_SECTION_TABLE_DATA ||
 		 specs->section == DATA_SECTION_TABLE_DATA_PARTS ||
@@ -978,6 +1045,17 @@ copydb_prepare_index_specs(CopyDataSpec *specs, PGSQL *pgsql)
 		return false;
 	}
 
+	/*
+	 * Fetch FK constraints separately from indexes so pgcopydb can handle
+	 * creation directly with automatic NOT VALID retry on SQLSTATE 23503.
+	 */
+	if (!schema_list_fk_constraints(pgsql, &(specs->filters), sourceDB,
+									specs->deferValidateFKs))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
 	(void) catalog_stop_timing(&timing);
 
 	if (!catalog_register_section(sourceDB, &timing))
@@ -1348,7 +1426,9 @@ copydb_fetch_filtered_oids(CopyDataSpec *specs, PGSQL *pgsql)
 			if (!catalog_prepare_filter(filtersDB,
 										specs->skipExtensions ||
 										(specs->extRequirements != NULL),
-										specs->skipCollations))
+										specs->skipCollations,
+										specs->skipPublications,
+										&(specs->filters)))
 			{
 				log_error("Failed to prepare filtering hash-table, "
 						  "see above for details");
@@ -1539,7 +1619,9 @@ copydb_fetch_filtered_oids(CopyDataSpec *specs, PGSQL *pgsql)
 		if (!catalog_prepare_filter(filtersDB,
 									specs->skipExtensions ||
 									(specs->extRequirements != NULL),
-									specs->skipCollations))
+									specs->skipCollations,
+									specs->skipPublications,
+									&(specs->filters)))
 		{
 			log_error("Failed to prepare filtering hash-table, "
 					  "see above for details");

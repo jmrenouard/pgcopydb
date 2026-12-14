@@ -24,7 +24,8 @@ typedef enum
 	SOURCE_FILTER_EXCLUDE_INDEX,
 	SOURCE_FILTER_INCLUDE_ONLY_TABLE,
 	SOURCE_FILTER_EXCLUDE_EXTENSION,
-	SOURCE_FILTER_INCLUDE_ONLY_EXTENSION
+	SOURCE_FILTER_INCLUDE_ONLY_EXTENSION,
+	SOURCE_FILTER_EXCLUDE_EVENT_TRIGGER
 } SourceFilterSection;
 
 typedef struct SourceFilterSchema
@@ -65,6 +66,18 @@ typedef struct SourceFilterExtensionList
 	int count;
 	SourceFilterExtension *array;   /* malloc'ed area */
 } SourceFilterExtensionList;
+
+
+typedef struct SourceFilterEventTrigger
+{
+	char evtname[PG_NAMEDATALEN];
+} SourceFilterEventTrigger;
+
+typedef struct SourceFilterEventTriggerList
+{
+	int count;
+	SourceFilterEventTrigger *array;    /* malloc'ed area */
+} SourceFilterEventTriggerList;
 
 
 /*
@@ -163,6 +176,7 @@ typedef struct SourceFilters
 	SourceFilterTableList excludeIndexList;
 	SourceFilterExtensionList excludeExtensionList;
 	SourceFilterExtensionList includeOnlyExtensionList;
+	SourceFilterEventTriggerList excludeEventTriggerList;
 
 	/*
 	 * Regex pattern lists, parsed from ~/pattern/ INI entries.
@@ -184,6 +198,10 @@ bool parse_filters(const char *filebname, SourceFilters *filters);
 bool filters_validate_and_normalize(PGSQL *pgsql, SourceFilters *filters);
 
 bool filters_as_json(SourceFilters *filters, JSON_Value *jsFilter);
+bool filters_from_json(const char *jsonString, SourceFilters *filters);
+
+bool shouldFilterOutTable(const char *nspname, const char *relname,
+						  SourceFilters *filters);
 
 bool filter_entry_is_pattern(const char *entry);
 bool parse_filter_table_pattern(SourceFilterTablePattern *pattern,

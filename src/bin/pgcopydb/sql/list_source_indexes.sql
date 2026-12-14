@@ -49,6 +49,7 @@ SELECT i.oid,
        filters f
 
  WHERE r.relkind IN ('r', 'm') AND r.relpersistence IN ('p', 'u')
+   AND (r.relpersistence != 'u' OR NOT pg_is_in_recovery())
    AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
    AND n.nspname !~ 'pgcopydb'
    -- extension guard

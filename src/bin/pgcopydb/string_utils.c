@@ -363,6 +363,91 @@ IntervalToString(uint64_t millisecs, char *buffer, size_t size)
 
 
 /*
+ * cli_parse_duration parses a duration string like "30s", "15m", "2h" into
+ * seconds. A bare number (no suffix) is treated as seconds. Returns false on
+ * parse error.
+ */
+bool
+cli_parse_duration(const char *str, int *seconds)
+{
+	if (str == NULL || str[0] == '\0')
+	{
+		return false;
+	}
+
+	char *end = NULL;
+
+	errno = 0;
+
+	long value = strtol(str, &end, 10);
+
+	if (end == str || value < 0)
+	{
+		return false;
+	}
+	else if (errno != 0)
+	{
+		return false;
+	}
+
+	if (*end == '\0')
+	{
+		/* bare number, treat as seconds */
+		if (value > INT_MAX)
+		{
+			return false;
+		}
+		*seconds = (int) value;
+		return true;
+	}
+
+	if (*(end + 1) != '\0')
+	{
+		/* trailing characters after suffix */
+		return false;
+	}
+
+	switch (*end)
+	{
+		case 's':
+		{
+			if (value > INT_MAX)
+			{
+				return false;
+			}
+			*seconds = (int) value;
+			return true;
+		}
+
+		case 'm':
+		{
+			if (value > INT_MAX / 60)
+			{
+				return false;
+			}
+			*seconds = (int) (value * 60);
+			return true;
+		}
+
+		case 'h':
+		{
+			if (value > INT_MAX / 3600)
+			{
+				return false;
+			}
+			*seconds = (int) (value * 3600);
+			return true;
+		}
+
+		default:
+		{
+			return false;
+		}
+	}
+}
+
+
+/*
  * countLines returns how many line separators (\n) are found in the given
  * string.
  */
@@ -460,6 +545,11 @@ splitLines(LinesBuffer *lbuf, char *buffer)
 
 
 /*
+ * Track the last count of "errors ignored on restore" from pg_restore output.
+ */
+static int lastIgnoredRestoreErrors = 0;
+
+/*
  * processBufferCallback is a function callback to use with the subcommands.c
  * library when we want to output a command's output as it's running, such as
  * when running a pg_basebackup or vacuumdb command.
@@ -487,6 +577,28 @@ processBufferCallback(const char *buffer, bool error)
 			char *matchDebug = regexp_first_match(line, debugPattern);
 
 			int logLevel = error ? LOG_ERROR : LOG_INFO;
+
+			/* Parse "errors ignored on restore: N" from pg_restore */
+			if (strstr(line, "errors ignored on restore:") != NULL)
+			{
+				char *colon = strrchr(line, ':');
+
+				if (colon != NULL)
+				{
+					int count = 0;
+					char *numStart = colon + 1;
+
+					while (*numStart == ' ' || *numStart == '\t')
+					{
+						numStart++;
+					}
+
+					if (stringToInt(numStart, &count))
+					{
+						lastIgnoredRestoreErrors = count;
+					}
+				}
+			}
 
 			if (matchDebug != NULL)
 			{
@@ -621,4 +733,18 @@ pretty_print_count(char *buffer, size_t size, uint64_t number)
 
 		sformat(buffer, size, "%d %s", (int) count, suffixes[sIndex]);
 	}
+}
+
+
+/*
+ * Get the last count of ignored errors from pg_restore and reset it.
+ * This is used to determine if we should tolerate pg_restore exit code 1.
+ */
+int
+get_and_reset_ignored_restore_errors(void)
+{
+	int count = lastIgnoredRestoreErrors;
+
+	lastIgnoredRestoreErrors = 0;
+	return count;
 }

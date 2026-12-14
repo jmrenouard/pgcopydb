@@ -219,6 +219,7 @@ cli_copydb_getenv(CopyDBOptions *options)
 	options->restoreOptions.jobs = DEFAULT_RESTORE_JOBS;
 	options->lObjectJobs = DEFAULT_LARGE_OBJECTS_JOBS;
 	options->splitTablesLargerThan.bytes = DEFAULT_SPLIT_TABLES_LARGER_THAN;
+	options->restoreOptions.restoreTolerance = DEFAULT_RESTORE_TOLERANCE;
 
 	EnvParser parsers[] = {
 		{
@@ -288,6 +289,26 @@ cli_copydb_getenv(CopyDBOptions *options)
 		{
 			PGCOPYDB_REPLAY_NO_OP_UPDATES, ENV_TYPE_BOOL,
 			&(options->replayNoOpUpdates)
+		},
+		{
+			PGCOPYDB_SKIP_XID_CHECK, ENV_TYPE_BOOL,
+			&(options->skipXidCheck)
+		},
+		{
+			PGCOPYDB_RESTORE_TOLERANCE, ENV_TYPE_INT,
+			&(options->restoreOptions.restoreTolerance), 0, true, 0
+		},
+		{
+			PGCOPYDB_DEFER_INDEXES, ENV_TYPE_BOOL,
+			&(options->deferIndexes)
+		},
+		{
+			PGCOPYDB_DEFER_ANALYZE, ENV_TYPE_BOOL,
+			&(options->deferAnalyze)
+		},
+		{
+			PGCOPYDB_DEFER_VALIDATE_FKS, ENV_TYPE_BOOL,
+			&(options->deferValidateFKs)
 		}
 	};
 
@@ -730,6 +751,15 @@ cli_copy_db_getopts(int argc, char **argv)
 		{ "skip-ext-comment", no_argument, NULL, 'M' },
 		{ "skip-ext-comments", no_argument, NULL, 'M' },
 		{ "skip-collations", no_argument, NULL, 'l' },
+		{ "skip-publications", no_argument, NULL, 'G' },
+		{ "skip-row-security", no_argument, NULL, 1013 },
+		{ "skip-xid-check", no_argument, NULL, 'K' },
+		{ "restore-tolerance", required_argument, NULL, 1009 },
+		{ "defer-indexes", no_argument, NULL, 1010 },
+		{ "defer-analyze", no_argument, NULL, 1011 },
+		{ "defer-validate-fks", no_argument, NULL, 1012 },
+		{ "prune-threshold", required_argument, NULL, 1014 },
+		{ "prune-min-age", required_argument, NULL, 1015 },
 		{ "skip-vacuum", no_argument, NULL, 'U' },
 		{ "skip-analyze", no_argument, NULL, 'a' },
 		{ "skip-db-properties", no_argument, NULL, 'g' },
@@ -785,7 +815,7 @@ cli_copy_db_getopts(int argc, char **argv)
 	cli_read_coordinator_env(&options);
 
 	const char *optstring =
-		"S:T:D:J:I:b:L:u:mcAPOXj:xBeMlUagkynF:F:Q:irRCN:fp:ws:o:tE:Vvdzqh";
+		"S:T:D:J:I:b:L:u:mcAPOXj:xBeMlGUagkynF:F:Q:irRCN:fp:ws:o:tE:KVvdzqh";
 
 	while ((c = getopt_long(argc, argv,
 							optstring, long_options, &option_index)) != -1)
@@ -998,6 +1028,97 @@ cli_copy_db_getopts(int argc, char **argv)
 			{
 				options.skipCollations = true;
 				log_trace("--skip-collations");
+				break;
+			}
+
+			case 'G':
+			{
+				options.skipPublications = true;
+				log_trace("--skip-publications");
+				break;
+			}
+
+			case 1013:      /* --skip-row-security */
+			{
+				options.skipRowSecurity = true;
+				log_trace("--skip-row-security");
+				break;
+			}
+
+			case 'K':
+			{
+				options.skipXidCheck = true;
+				log_trace("--skip-xid-check");
+				break;
+			}
+
+			case 1009:      /* --restore-tolerance */
+			{
+				if (!stringToInt(optarg, &(options.restoreOptions.restoreTolerance)) ||
+					options.restoreOptions.restoreTolerance < 0)
+				{
+					log_fatal("Failed to parse --restore-tolerance count: \"%s\"",
+							  optarg);
+					++errors;
+				}
+				log_trace("--restore-tolerance %d",
+						  options.restoreOptions.restoreTolerance);
+				break;
+			}
+
+			case 1010:      /* --defer-indexes */
+			{
+				options.deferIndexes = true;
+				log_trace("--defer-indexes");
+				break;
+			}
+
+			case 1011:      /* --defer-analyze */
+			{
+				options.deferAnalyze = true;
+				log_trace("--defer-analyze");
+				break;
+			}
+
+			case 1012:      /* --defer-validate-fks */
+			{
+				options.deferValidateFKs = true;
+				log_trace("--defer-validate-fks");
+				break;
+			}
+
+			case 1014:      /* --prune-threshold */
+			{
+				if (!cli_parse_bytes_pretty(
+						optarg,
+						&(options.pruneThresholdBytes),
+						(char *) &(options.pruneThresholdPretty),
+						sizeof(options.pruneThresholdPretty)))
+				{
+					log_fatal("Failed to parse --prune-threshold: \"%s\"",
+							  optarg);
+					++errors;
+				}
+				log_trace("--prune-threshold %s (%lld)",
+						  options.pruneThresholdPretty,
+						  (long long) options.pruneThresholdBytes);
+				break;
+			}
+
+			case 1015:      /* --prune-min-age */
+			{
+				if (!cli_parse_duration(optarg, &(options.pruneMinAgeSeconds)))
+				{
+					log_fatal("Failed to parse --prune-min-age: \"%s\"",
+							  optarg);
+					++errors;
+				}
+				strlcpy(options.pruneMinAgePretty,
+						optarg,
+						sizeof(options.pruneMinAgePretty));
+				log_trace("--prune-min-age %s (%ds)",
+						  options.pruneMinAgePretty,
+						  options.pruneMinAgeSeconds);
 				break;
 			}
 

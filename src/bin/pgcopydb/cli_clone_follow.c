@@ -34,6 +34,7 @@
 	"  --table-jobs                  Number of concurrent COPY jobs to run\n" \
 	"  --index-jobs                  Number of concurrent CREATE INDEX jobs to run\n" \
 	"  --restore-jobs                Number of concurrent jobs for pg_restore\n" \
+	"  --restore-tolerance           Max pg_restore errors to tolerate (default 10)\n" \
 	"  --large-objects-jobs          Number of concurrent Large Objects jobs to run\n" \
 	"  --split-tables-larger-than    Same-table concurrency size threshold\n" \
 	"  --split-max-parts             Maximum number of jobs for Same-table concurrency \n" \
@@ -49,10 +50,13 @@
 	"  --skip-extensions             Skip restoring extensions\n" \
 	"  --skip-ext-comments           Skip restoring COMMENT ON EXTENSION\n" \
 	"  --skip-collations             Skip restoring collations\n" \
+	"  --skip-publications           Skip restoring publications\n" \
+	"  --skip-row-security           Skip restoring row security policies and RLS enablement\n" \
 	"  --skip-vacuum                 Skip running VACUUM ANALYZE\n" \
 	"  --skip-analyze                Skip running vacuumdb --analyze-only\n" \
 	"  --skip-db-properties          Skip copying ALTER DATABASE SET properties\n" \
 	"  --skip-split-by-ctid          Skip spliting tables by ctid\n" \
+	"  --skip-xid-check              Skip the XID wraparound proximity check\n" \
 	"  --requirements <filename>     List extensions requirements\n" \
 	"  --filters <filename>          Use the filters defined in <filename>\n" \
 	"  --fail-fast                   Abort early in case of error\n" \
@@ -62,6 +66,7 @@
 	"  --snapshot                    Use snapshot obtained with pg_export_snapshot\n" \
 	"  --follow                      Implement logical decoding to replay changes\n" \
 	"  --plugin                      Output plugin to use (pgoutput, test_decoding, wal2json)\n" \
+	"  --publication                 Publication to use with the pgoutput plugin\n" \
 	"  --wal2json-numeric-as-string  Print numeric data type as string when using wal2json output plugin\n" \
 	"  --slot-name                   Use this Postgres replication slot name\n" \
 	"  --create-slot                 Create the replication slot\n" \
@@ -70,7 +75,12 @@
 	"  --restart-window <seconds>    ... within this many seconds (default 300)\n" \
 	"  --origin                      Use this Postgres replication origin node name\n" \
 	"  --endpos                      Stop replaying changes when reaching this LSN\n" \
+	"  --defer-indexes               Defer index building until after all table data is copied\n" \
+	"  --defer-analyze               Defer ANALYZE until after post-data restore\n" \
+	"  --defer-validate-fks          Create FK constraints as NOT VALID, skipping validation scan\n" \
 	"  --use-copy-binary             Use the COPY BINARY format for COPY operations\n" \
+	"  --prune-threshold             Max size of applied CDC files to retain (e.g. 10GB, 0 to disable)\n" \
+	"  --prune-min-age               Min age before applied CDC files can be deleted (e.g. 15m, 2h)\n" \
 	"  --all-databases               Clone all databases found on the source instance\n" \
 
 CommandLine clone_command =
@@ -106,6 +116,7 @@ CommandLine follow_command =
 		"  --not-consistent              Allow taking a new snapshot on the source database\n"
 		"  --snapshot                    Use snapshot obtained with pg_export_snapshot\n"
 		"  --plugin                      Output plugin to use (pgoutput, test_decoding, wal2json)\n"
+		"  --publication                 Publication to use with the pgoutput plugin\n"
 		"  --wal2json-numeric-as-string  Print numeric data type as string when using wal2json output plugin\n"
 		"  --slot-name                   Use this Postgres replication slot name\n"
 		"  --create-slot                 Create the replication slot\n"
@@ -113,7 +124,9 @@ CommandLine follow_command =
 		"  --max-restarts <n>            Restart failed follow sub-processes at most n times (default 5)\n"
 		"  --restart-window <seconds>    ... within this many seconds (default 300)\n"
 		"  --origin                      Use this Postgres replication origin node name\n"
-		"  --endpos                      Stop replaying changes when reaching this LSN\n",
+		"  --endpos                      Stop replaying changes when reaching this LSN\n"
+		"  --prune-threshold             Max size of applied CDC files to retain (e.g. 10GB, 0 to disable)\n"
+		"  --prune-min-age               Min age before applied CDC files can be deleted (e.g. 15m, 2h)\n",
 		cli_copy_db_getopts,
 		cli_follow);
 
@@ -126,7 +139,8 @@ static bool start_follow_process(CopyDataSpec *copySpecs,
 								 StreamSpecs *streamSpecs,
 								 pid_t *pid);
 
-static bool cli_clone_follow_wait_subprocess(const char *name, pid_t pid);
+static bool cli_clone_follow_wait_subprocess(const char *name, pid_t pid,
+											 CopyDataSpec *copySpecs);
 
 
 /*
@@ -572,13 +586,20 @@ cli_clone(int argc, char **argv)
 	}
 
 	/* wait until the clone process is finished */
-	bool success = cli_clone_follow_wait_subprocess("clone", clonePID);
+	bool success =
+		cli_clone_follow_wait_subprocess("clone",
+										 clonePID,
+										 exportSnapshot ? &copySpecs : NULL);
 
 	/* close our top-level copy db connection and snapshot */
-	if (exportSnapshot && !copydb_close_snapshot(&copySpecs))
+	if (exportSnapshot &&
+		copySpecs.sourceSnapshot.state != SNAPSHOT_STATE_CLOSED)
 	{
-		/* errors have already been logged */
-		exit(EXIT_CODE_SOURCE);
+		if (!copydb_close_snapshot(&copySpecs))
+		{
+			/* errors have already been logged */
+			exit(EXIT_CODE_SOURCE);
+		}
 	}
 
 	/* make sure all sub-processes are now finished */
@@ -631,6 +652,16 @@ clone_and_follow(CopyDataSpec *copySpecs)
 								  ? copyDBoptions.maxReplayDBSize
 								  : (1ULL << 30);
 
+	streamSpecs.pruneThresholdBytes = copyDBoptions.pruneThresholdBytes;
+	streamSpecs.pruneMinAgeSeconds = copyDBoptions.pruneMinAgeSeconds;
+
+	if (streamSpecs.pruneThresholdBytes > 0 &&
+		streamSpecs.pruneMinAgeSeconds == 0 &&
+		copyDBoptions.pruneMinAgePretty[0] == '\0')
+	{
+		streamSpecs.pruneMinAgeSeconds = 900;
+	}
+
 	/* optional follow coordinator TCP endpoint (--host/--port) */
 	strlcpy(streamSpecs.coordHost, copyDBoptions.host,
 			sizeof(streamSpecs.coordHost));
@@ -660,6 +691,70 @@ clone_and_follow(CopyDataSpec *copySpecs)
 	{
 		/* errors have already been logged */
 		exit(EXIT_CODE_SOURCE);
+	}
+
+	/*
+	 * When the source is a read-only standby, validate that prerequisites
+	 * are met: PostgreSQL >= 16 (required for logical replication from
+	 * standby) and hot_standby_feedback = on (prevents replication slot
+	 * invalidation on the standby).
+	 */
+	if (copySpecs->sourceSnapshot.isReadOnly)
+	{
+		PGSQL srcValidation = { 0 };
+
+		if (!pgsql_init(&srcValidation,
+						copySpecs->connStrings.source_pguri,
+						PGSQL_CONN_SOURCE))
+		{
+			log_error("Failed to init connection for standby validation");
+			exit(EXIT_CODE_SOURCE);
+		}
+
+		if (!pgsql_server_version(&srcValidation))
+		{
+			log_error("Failed to query server version for standby validation");
+			pgsql_finish(&srcValidation);
+			exit(EXIT_CODE_SOURCE);
+		}
+
+		if (srcValidation.pgversion_num < 160000)
+		{
+			log_fatal("Logical replication from a standby requires "
+					  "PostgreSQL 16 or later, source server is %s",
+					  srcValidation.pgversion);
+			pgsql_finish(&srcValidation);
+			exit(EXIT_CODE_SOURCE);
+		}
+
+		SingleValueResultContext ctx = { { 0 }, PGSQL_RESULT_BOOL, false };
+		const char *sql =
+			"SELECT current_setting('hot_standby_feedback')::bool";
+
+		if (!pgsql_execute_with_params(&srcValidation, sql,
+									   0, NULL, NULL,
+									   &ctx,
+									   &parseSingleValueResult))
+		{
+			log_error("Failed to query hot_standby_feedback");
+			pgsql_finish(&srcValidation);
+			exit(EXIT_CODE_SOURCE);
+		}
+
+		if (!ctx.parsedOk || !ctx.boolVal)
+		{
+			log_fatal("Logical replication from a standby requires "
+					  "hot_standby_feedback = on to prevent "
+					  "replication slot invalidation");
+			pgsql_finish(&srcValidation);
+			exit(EXIT_CODE_SOURCE);
+		}
+
+		log_info("Standby validation passed: PostgreSQL %s with "
+				 "hot_standby_feedback = on",
+				 srcValidation.pgversion);
+
+		pgsql_finish(&srcValidation);
 	}
 
 	/*
@@ -725,13 +820,16 @@ clone_and_follow(CopyDataSpec *copySpecs)
 
 	/* wait until the clone process is finished */
 	bool success =
-		cli_clone_follow_wait_subprocess("clone", clonePID);
+		cli_clone_follow_wait_subprocess("clone", clonePID, copySpecs);
 
 	/* close our top-level copy db connection and snapshot */
-	if (!copydb_close_snapshot(copySpecs))
+	if (copySpecs->sourceSnapshot.state != SNAPSHOT_STATE_CLOSED)
 	{
-		/* errors have already been logged */
-		exit(EXIT_CODE_SOURCE);
+		if (!copydb_close_snapshot(copySpecs))
+		{
+			/* errors have already been logged */
+			exit(EXIT_CODE_SOURCE);
+		}
 	}
 
 	/*
@@ -753,11 +851,63 @@ clone_and_follow(CopyDataSpec *copySpecs)
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
 
+	/*
+	 * When --defer-indexes with --follow, the clone process exited after COPY
+	 * without building indexes. Run STEP 10 here so index workers are direct
+	 * children of this process and their semaphores survive CDC failures.
+	 */
+	if (copySpecs->deferIndexes)
+	{
+		log_info("STEP 10: restore the post-data section to the target database");
+
+		if (!catalog_open_from_specs(copySpecs))
+		{
+			log_error("Failed to open catalogs for deferred index creation");
+			(void) copydb_fatal_exit();
+			exit(EXIT_CODE_INTERNAL_ERROR);
+		}
+
+		if (!copydb_target_finalize_schema(copySpecs))
+		{
+			log_error("Failed to finalize schema, see above for details");
+			(void) copydb_fatal_exit();
+			exit(EXIT_CODE_INTERNAL_ERROR);
+		}
+
+		DatabaseCatalog *sourceDB = &(copySpecs->catalogs.source);
+
+		log_info("Updating the pgcopydb.sentinel to enable applying changes");
+
+		if (!sentinel_update_apply(sourceDB, true))
+		{
+			(void) copydb_fatal_exit();
+			exit(EXIT_CODE_INTERNAL_ERROR);
+		}
+
+		if (copySpecs->deferAnalyze)
+		{
+			log_info("Running deferred ANALYZE on target database");
+
+			if (!pg_vacuumdb_analyze_only_target(&(copySpecs->pgPaths),
+												 &(copySpecs->connStrings),
+												 copySpecs->tableJobs))
+			{
+				log_warn("Failed to run deferred ANALYZE, "
+						 "run vacuumdb --analyze-only manually before cutover");
+			}
+		}
+
+		if (!catalog_close_from_specs(copySpecs))
+		{
+			log_error("Failed to close catalogs after deferred index creation");
+		}
+	}
+
 	/* now wait until the follow process is finished, if it's been started */
 	if (followPID != -1)
 	{
 		success = success &&
-				  cli_clone_follow_wait_subprocess("follow", followPID);
+				  cli_clone_follow_wait_subprocess("follow", followPID, NULL);
 	}
 
 	/*
@@ -780,6 +930,14 @@ clone_and_follow(CopyDataSpec *copySpecs)
 			/* errors have already been logged */
 			exit(EXIT_CODE_TARGET);
 		}
+	}
+
+	if (success && copySpecs->deferValidateFKs)
+	{
+		log_warn("--defer-validate-fks was used: foreign key constraints on "
+				 "the target were created NOT VALID and have NOT been "
+				 "validated. Before cutover, validate them on the target with "
+				 "ALTER TABLE ... VALIDATE CONSTRAINT <name> for each FK");
 	}
 
 	/* make sure all sub-processes are now finished */
@@ -835,6 +993,16 @@ cli_follow(int argc, char **argv)
 	specs.maxReplayDBSize = copyDBoptions.maxReplayDBSize > 0
 							? copyDBoptions.maxReplayDBSize
 							: (1ULL << 30);
+
+	specs.pruneThresholdBytes = copyDBoptions.pruneThresholdBytes;
+	specs.pruneMinAgeSeconds = copyDBoptions.pruneMinAgeSeconds;
+
+	if (specs.pruneThresholdBytes > 0 &&
+		specs.pruneMinAgeSeconds == 0 &&
+		copyDBoptions.pruneMinAgePretty[0] == '\0')
+	{
+		specs.pruneMinAgeSeconds = 900;
+	}
 
 	/* optional follow coordinator TCP endpoint (--host/--port or env) */
 	strlcpy(specs.coordHost, copyDBoptions.host, sizeof(specs.coordHost));
@@ -910,10 +1078,56 @@ cli_follow(int argc, char **argv)
 		exit(EXIT_CODE_SOURCE);
 	}
 
+	/*
+	 * The snapshot connection is only needed for the catalog read above;
+	 * nothing in the follow phase uses it. Close it now so a follow-only run
+	 * doesn't hold it idle-in-transaction for the whole run.
+	 */
+	if (copySpecs.sourceSnapshot.pgsql.connection != NULL)
+	{
+		if (!copydb_close_snapshot(&copySpecs))
+		{
+			/* errors have already been logged */
+			exit(EXIT_CODE_SOURCE);
+		}
+	}
+
 	if (!follow_main_loop(&copySpecs, &specs))
 	{
 		/* errors have already been logged */
 		exit(EXIT_CODE_INTERNAL_ERROR);
+	}
+
+	/*
+	 * When CDC has durably reached endpos (cutover), reset sequences on the
+	 * target database to match the current values on the source.
+	 */
+	bool reachedEndpos = false;
+
+	if (!follow_reached_endpos(&specs, &reachedEndpos))
+	{
+		/* errors have already been logged */
+		exit(EXIT_CODE_INTERNAL_ERROR);
+	}
+
+	if (reachedEndpos)
+	{
+		log_info("Resetting sequences on the target database to match the "
+				 "current values on the source database");
+
+		if (!follow_reset_sequences(&copySpecs, &specs))
+		{
+			/* errors have already been logged */
+			exit(EXIT_CODE_TARGET);
+		}
+	}
+
+	if (copySpecs.deferValidateFKs)
+	{
+		log_warn("--defer-validate-fks was used: foreign key constraints on "
+				 "the target were created NOT VALID and have NOT been "
+				 "validated. Before cutover, validate them on the target with "
+				 "ALTER TABLE ... VALIDATE CONSTRAINT <name> for each FK");
 	}
 }
 
@@ -992,6 +1206,21 @@ copydb_clone_database(CopyDataSpec *copySpecs)
 		return false;
 	}
 
+	/*
+	 * On --resume the per-run part/index election tables still hold the pids of
+	 * dead prior-run workers. Clear them now, single-threaded and before any
+	 * table-data worker is forked, so a fresh election among live workers
+	 * re-drives index/constraint creation for split (multi-part) tables.
+	 */
+	if (copySpecs->resume)
+	{
+		if (!copydb_resume_reset_part_election(copySpecs))
+		{
+			/* errors have already been logged */
+			return false;
+		}
+	}
+
 	/* now register in the catalogs the already known startTime */
 	if (!summary_start_timing(sourceDB, TIMING_SECTION_TOTAL))
 	{
@@ -1046,30 +1275,73 @@ copydb_clone_database(CopyDataSpec *copySpecs)
 	if (!copydb_copy_all_table_data(copySpecs))
 	{
 		/* errors have already been logged */
-		return false;
-	}
-
-	log_info("STEP 10: restore the post-data section to the target database");
-
-	if (!copydb_target_finalize_schema(copySpecs))
-	{
-		log_error("Failed to finalize schema on the target database, "
-				  "see above for details");
+		(void) summary_print_failure_report(copySpecs);
 		return false;
 	}
 
 	/*
-	 * When --follow has been used, now is the time to allow for the catchup
-	 * process to start applying the prefetched changes.
+	 * Fallback: write snapshot-done signal if COPY supervisor didn't
+	 * (e.g. zero tables, or COPY supervisor failed before writing it).
 	 */
-	if (copySpecs->follow)
-	{
-		log_info("Updating the pgcopydb.sentinel to enable applying changes");
+	TopLevelTiming snDoneTiming = { 0 };
 
-		if (!sentinel_update_apply(sourceDB, true))
+	if (!summary_lookup_timing(sourceDB, &snDoneTiming,
+							   TIMING_SECTION_SNAPSHOT_DONE) ||
+		snDoneTiming.doneTime == 0)
+	{
+		if (!summary_start_timing(sourceDB, TIMING_SECTION_SNAPSHOT_DONE) ||
+			!summary_stop_timing(sourceDB, TIMING_SECTION_SNAPSHOT_DONE))
 		{
-			/* errors have already been logged */
+			log_warn("Failed to write snapshot-done signal");
+		}
+	}
+
+	/*
+	 * When --defer-indexes AND --follow, STEP 10 is handled by the
+	 * parent process so that index workers survive CDC failures.
+	 */
+	if (copySpecs->follow && copySpecs->deferIndexes)
+	{
+		log_info("STEP 10: deferred to parent process (clone --follow)");
+	}
+	else
+	{
+		log_info("STEP 10: restore the post-data section to the target database");
+
+		if (!copydb_target_finalize_schema(copySpecs))
+		{
+			log_error("Failed to finalize schema on the target database, "
+					  "see above for details");
+			(void) summary_print_failure_report(copySpecs);
 			return false;
+		}
+
+		if (copySpecs->deferAnalyze)
+		{
+			log_info("Running deferred ANALYZE on target database");
+
+			if (!pg_vacuumdb_analyze_only_target(&(copySpecs->pgPaths),
+												 &(copySpecs->connStrings),
+												 copySpecs->tableJobs))
+			{
+				log_warn("Failed to run deferred ANALYZE, "
+						 "run vacuumdb --analyze-only manually before cutover");
+			}
+		}
+
+		/*
+		 * When --follow has been used, now is the time to allow for the
+		 * catchup process to start applying the prefetched changes.
+		 */
+		if (copySpecs->follow)
+		{
+			log_info("Updating the pgcopydb.sentinel to enable applying changes");
+
+			if (!sentinel_update_apply(sourceDB, true))
+			{
+				/* errors have already been logged */
+				return false;
+			}
 		}
 	}
 
@@ -1173,11 +1445,14 @@ start_follow_process(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs,
  * finished.
  */
 static bool
-cli_clone_follow_wait_subprocess(const char *name, pid_t pid)
+cli_clone_follow_wait_subprocess(const char *name, pid_t pid,
+								 CopyDataSpec *copySpecs)
 {
 	bool exited = false;
 	int returnCode = -1;
 	int sig = 0;
+	bool snapshotClosed = (copySpecs == NULL);
+	bool catalogOpenedHere = false;
 
 	if (pid < 0)
 	{
@@ -1213,8 +1488,57 @@ cli_clone_follow_wait_subprocess(const char *name, pid_t pid)
 					  details);
 		}
 
+		/*
+		 * Poll the catalog for the snapshot-done signal written by the
+		 * clone child after all snapshot-dependent work finishes.
+		 * Release the source snapshot early so vacuum can proceed while
+		 * indexes and constraints are built on the target.
+		 */
+		if (!snapshotClosed)
+		{
+			DatabaseCatalog *sourceDB = &(copySpecs->catalogs.source);
+
+			if (sourceDB->db == NULL && file_exists(sourceDB->dbfile))
+			{
+				if (catalog_init(sourceDB))
+				{
+					catalogOpenedHere = true;
+				}
+			}
+
+			if (sourceDB->db != NULL)
+			{
+				TopLevelTiming timing = { 0 };
+
+				if (summary_lookup_timing(sourceDB, &timing,
+										  TIMING_SECTION_SNAPSHOT_DONE) &&
+					timing.doneTime > 0)
+				{
+					if (copydb_close_snapshot(copySpecs))
+					{
+						snapshotClosed = true;
+						log_info("Source snapshot released: "
+								 "all snapshot-dependent work is complete");
+					}
+					else
+					{
+						log_warn("Failed to release snapshot early, "
+								 "will close after clone completes");
+						snapshotClosed = true;
+					}
+				}
+			}
+		}
+
 		/* avoid busy looping, wait for 150ms before checking again */
 		pg_usleep(150 * 1000);
+	}
+
+	if (catalogOpenedHere)
+	{
+		DatabaseCatalog *sourceDB = &(copySpecs->catalogs.source);
+
+		(void) catalog_close(sourceDB);
 	}
 
 	return returnCode == 0 && signal_is_handled(sig);

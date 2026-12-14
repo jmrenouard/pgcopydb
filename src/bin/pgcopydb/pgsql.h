@@ -276,11 +276,15 @@ void pgsql_set_retry_policy(ConnectionRetryPolicy *retryPolicy,
 							int maxSleepTime,
 							int baseSleepTime);
 void pgsql_set_interactive_retry_policy(ConnectionRetryPolicy *retryPolicy);
+void pgsql_set_copy_retry_policy(ConnectionRetryPolicy *retryPolicy);
 int pgsql_compute_connection_retry_sleep_time(ConnectionRetryPolicy *retryPolicy);
 void pgsql_retry_policy_renew(ConnectionRetryPolicy *retryPolicy);
 bool pgsql_retry_policy_expired(ConnectionRetryPolicy *retryPolicy);
 
 bool pgsql_state_is_connection_error(PGSQL *pgsql);
+bool pgsql_is_permissions_error(PGSQL *pgsql);
+bool pgsql_is_origin_in_use_error(PGSQL *pgsql);
+bool pgsql_terminate_origin_holder(PGSQL *pgsql, PGSQL *applyConn, const char *nodeName);
 
 void pgsql_finish(PGSQL *pgsql);
 void parseSingleValueResult(void *ctx, PGresult *result);
@@ -630,9 +634,25 @@ bool pgsql_get_pgcopydb_reserved_oids(PGSQL *pgsql, PgcopydbReservedOids *oids);
 /* Forward declaration; full definition in filtering.h */
 struct SourceFilters;
 
+/* what decides if CREATE PUBLICATION can succeed on the source */
+typedef struct PublicationPrivileges
+{
+	char rolename[NAMEDATALEN];
+	char dbname[NAMEDATALEN];
+	bool isSuperuser;
+	bool canCreateInDatabase;
+	int64_t tableCount;
+	int64_t notOwnedCount;
+	char notOwnedExample[BUFSIZE];
+} PublicationPrivileges;
+
 bool pgsql_create_publication(PGSQL *pgsql, const char *pubName,
 							  struct SourceFilters *filters);
 bool pgsql_drop_publication(PGSQL *pgsql, const char *pubName);
+bool pgsql_publication_exists(PGSQL *pgsql, const char *pubName, bool *exists);
+bool pgsql_check_publication_privileges(PGSQL *pgsql,
+										struct SourceFilters *filters,
+										PublicationPrivileges *privs);
 
 bool pgsql_role_exists(PGSQL *pgsql, const char *roleName, bool *exists);
 

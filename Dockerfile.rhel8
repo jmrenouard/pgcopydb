@@ -1,0 +1,21 @@
+FROM rockylinux:8
+
+ARG PGVERSION=16
+
+RUN dnf install -y --nogpgcheck epel-release https://download.postgresql.org/pub/repos/yum/reporpms/EL-8-x86_64/pgdg-redhat-repo-latest.noarch.rpm && \
+    dnf config-manager --set-enabled powertools && \
+    dnf -qy module disable postgresql && \
+    dnf install -y --nogpgcheck \
+        gcc make git flex bison gc-devel ncurses-devel readline-devel openssl-devel zlib-devel \
+        postgresql${PGVERSION}-devel postgresql${PGVERSION} redhat-rpm-config \
+        lz4-devel libxslt-devel libxml2-devel pam-devel libselinux-devel krb5-devel file && \
+    dnf clean all
+
+WORKDIR /pgcopydb
+COPY . /pgcopydb
+
+ENV PATH=/usr/pgsql-${PGVERSION}/bin:$PATH
+
+RUN rm -f version GIT-VERSION-FILE && make -s version && make -s clean && make -s -j$(nproc) bin
+
+CMD ["./src/bin/pgcopydb/pgcopydb", "--version"]

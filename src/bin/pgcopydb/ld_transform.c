@@ -26,6 +26,7 @@
 #include "cli_root.h"
 #include "copydb.h"
 #include "env_utils.h"
+#include "filtering.h"
 #include "ld_pgoutput.h"
 #include "ld_store.h"
 #include "ld_stream.h"
@@ -89,6 +90,13 @@ static bool stream_write_truncate(ReplayDBStmt *replayStmt,
 static bool stream_write_ddl(ReplayDBStmt *replayStmt,
 							 LogicalMessageDDL *ddl);
 
+static void appendWhereClauseColumn(PQExpBuffer buf,
+									LogicalMessageAttribute *attr,
+									bool first,
+									int *pos);
+
+static void unquoteIdentifier(const char *src, char *dst, size_t size);
+
 static bool stream_write_file_txn(FILE *out,
 								  LogicalTransaction *txn,
 								  bool replayNoOpUpdates);
@@ -122,8 +130,9 @@ stream_transform_context_init(StreamSpecs *specs)
 	privateContext->outputDB = specs->outputDB;
 	privateContext->replayDB = specs->replayDB;
 
-	/* record which output plugin we are transforming — used for dispatch */
+	/* record which output plugin we are transforming -- used for dispatch */
 	privateContext->plugin = specs->slot.plugin;
+	privateContext->filters = &(specs->filters);
 
 
 	privateContext->transformPGSQL = &(specs->transformPGSQL);
@@ -510,6 +519,65 @@ stream_transform_prepare_message(StreamSpecs *specs,
 				log_error("pgoutput DML received outside of transaction");
 				return false;
 			}
+
+			/* skip DML/TRUNCATE targeting filtered-out tables */
+			const char *pgNspname = NULL;
+			const char *pgRelname = NULL;
+
+			switch (metadata->action)
+			{
+				case STREAM_ACTION_INSERT:
+				{
+					pgNspname = pgstmt->stmt.insert.table.nspname;
+					pgRelname = pgstmt->stmt.insert.table.relname;
+					break;
+				}
+
+				case STREAM_ACTION_UPDATE:
+				{
+					pgNspname = pgstmt->stmt.update.table.nspname;
+					pgRelname = pgstmt->stmt.update.table.relname;
+					break;
+				}
+
+				case STREAM_ACTION_DELETE:
+				{
+					pgNspname = pgstmt->stmt.delete.table.nspname;
+					pgRelname = pgstmt->stmt.delete.table.relname;
+					break;
+				}
+
+				case STREAM_ACTION_TRUNCATE:
+				{
+					pgNspname = pgstmt->stmt.truncate.table.nspname;
+					pgRelname = pgstmt->stmt.truncate.table.relname;
+					break;
+				}
+
+				default:
+				{
+					break;
+				}
+			}
+
+			if (pgNspname != NULL && privateContext->filters != NULL)
+			{
+				char nsp[PG_NAMEDATALEN] = { 0 };
+				char rel[PG_NAMEDATALEN] = { 0 };
+
+				unquoteIdentifier(pgNspname, nsp, sizeof(nsp));
+				unquoteIdentifier(pgRelname, rel, sizeof(rel));
+
+				if (shouldFilterOutTable(nsp, rel, privateContext->filters))
+				{
+					log_trace("Skipping %c on filtered-out table %s.%s",
+							  metadata->action, nsp, rel);
+					free(pgstmt);
+					privateContext->stmt = NULL;
+					return true;
+				}
+			}
+
 			if (!stream_transform_locate_by_key(privateContext, pgstmt))
 			{
 				/* errors have already been logged */
@@ -1749,6 +1817,68 @@ parseMessage(StreamContext *privateContext, char *message, JSON_Value *json)
 				}
 			}
 
+			/*
+			 * Skip DML/TRUNCATE destined for tables that are filtered out.
+			 * Table names on the statement may be SQL-escaped, while filter
+			 * lists hold bare identifiers, so unquote before comparing.
+			 */
+			const char *stmtNspname = NULL;
+			const char *stmtRelname = NULL;
+
+			switch (metadata->action)
+			{
+				case STREAM_ACTION_INSERT:
+				{
+					stmtNspname = stmt->stmt.insert.table.nspname;
+					stmtRelname = stmt->stmt.insert.table.relname;
+					break;
+				}
+
+				case STREAM_ACTION_UPDATE:
+				{
+					stmtNspname = stmt->stmt.update.table.nspname;
+					stmtRelname = stmt->stmt.update.table.relname;
+					break;
+				}
+
+				case STREAM_ACTION_DELETE:
+				{
+					stmtNspname = stmt->stmt.delete.table.nspname;
+					stmtRelname = stmt->stmt.delete.table.relname;
+					break;
+				}
+
+				case STREAM_ACTION_TRUNCATE:
+				{
+					stmtNspname = stmt->stmt.truncate.table.nspname;
+					stmtRelname = stmt->stmt.truncate.table.relname;
+					break;
+				}
+
+				default:
+				{
+					break;
+				}
+			}
+
+			if (stmtNspname != NULL && privateContext->filters != NULL)
+			{
+				char nsp[PG_NAMEDATALEN] = { 0 };
+				char rel[PG_NAMEDATALEN] = { 0 };
+
+				unquoteIdentifier(stmtNspname, nsp, sizeof(nsp));
+				unquoteIdentifier(stmtRelname, rel, sizeof(rel));
+
+				if (shouldFilterOutTable(nsp, rel, privateContext->filters))
+				{
+					log_trace("Skipping %c on filtered-out table %s.%s",
+							  metadata->action, nsp, rel);
+					free(stmt);
+					privateContext->stmt = NULL;
+					break;
+				}
+			}
+
 			if (!stream_transform_locate_by_key(privateContext, stmt))
 			{
 				/* errors have already been logged */
@@ -2590,6 +2720,39 @@ stream_write_insert(ReplayDBStmt *replayStmt, LogicalMessageInsert *insert)
 
 
 /*
+ * appendWhereClauseColumn appends a single column comparison to a WHERE
+ * clause buffer. For column types that lack an equality operator (e.g., json),
+ * the comparison is cast to text on both sides.
+ */
+static void
+appendWhereClauseColumn(PQExpBuffer buf,
+						LogicalMessageAttribute *attr,
+						bool first,
+						int *pos)
+{
+	/*
+	 * json has no equality operator, so cast both sides to text for
+	 * comparison. This is safe because logical decoding emits the exact
+	 * stored text representation of the json value.
+	 */
+	if (attr->typname != NULL && streq(attr->typname, "json"))
+	{
+		appendPQExpBuffer(buf, "%s%s::text = $%d::text",
+						  first ? "" : " and ",
+						  attr->attname,
+						  ++(*pos));
+	}
+	else
+	{
+		appendPQExpBuffer(buf, "%s%s = $%d",
+						  first ? "" : " and ",
+						  attr->attname,
+						  ++(*pos));
+	}
+}
+
+
+/*
  * stream_write_update writes an UPDATE statement.
  */
 static bool
@@ -2797,10 +2960,8 @@ stream_write_update(bool replayNoOpUpdates,
 				}
 				else
 				{
-					appendPQExpBuffer(buf, "%s%s = $%d",
-									  whereCount++ > 0 ? " and " : "",
-									  attr->attname,
-									  ++pos);
+					appendWhereClauseColumn(buf, attr,
+											whereCount++ == 0, &pos);
 
 					if (!stream_add_value_in_json_array(value, jsArray))
 					{
@@ -2930,10 +3091,7 @@ stream_write_delete(ReplayDBStmt *replayStmt, LogicalMessageDelete *delete)
 				}
 				else
 				{
-					appendPQExpBuffer(buf, "%s%s = $%d",
-									  v > 0 ? " and " : "",
-									  attr->attname,
-									  ++pos);
+					appendWhereClauseColumn(buf, attr, v == 0, &pos);
 
 					if (!stream_add_value_in_json_array(value, jsArray))
 					{
@@ -3155,33 +3313,23 @@ stream_add_value_in_json_array(LogicalMessageValue *value, JSON_Array *jsArray)
 			{
 				char string[BUFSIZE] = { 0 };
 
-				if (fmod(value->val.float8, 1) == 0.0)
+				/*
+				 * Emit the shortest decimal that round-trips to the same
+				 * double (15 to 17 significant digits). This both preserves
+				 * full precision and keeps clean values exact: "5.99" stays
+				 * "5.99" rather than "5.9900000000000002", which matters
+				 * because under REPLICA IDENTITY FULL the value is also a
+				 * WHERE-clause key and an over-precise literal would not
+				 * match the stored value.
+				 */
+				for (int precision = 15; precision <= 17; precision++)
 				{
-					sformat(string, sizeof(string), "%lld",
-							(long long) value->val.float8);
-				}
-				else
-				{
-					/*
-					 * IEEE 754 double precision requires 17 significant decimal
-					 * digits to round-trip without loss.  The previous "%f"
-					 * format produced only 6 decimal places, silently corrupting
-					 * values like -216237.00000035969.  Trailing zeros are
-					 * stripped so that the serialised form stays compact and
-					 * matches what wal2json / Postgres itself would emit.
-					 */
-					sformat(string, sizeof(string), "%.17f", value->val.float8);
+					sformat(string, sizeof(string), "%.*g",
+							precision, value->val.float8);
 
-					char *p = string + strlen(string) - 1;
-
-					while (p > string && *p == '0')
+					if (strtod(string, NULL) == value->val.float8)
 					{
-						*p-- = '\0';
-					}
-
-					if (*p == '.')
-					{
-						*p = '\0';
+						break;
 					}
 				}
 

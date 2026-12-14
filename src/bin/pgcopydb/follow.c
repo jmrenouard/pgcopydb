@@ -15,6 +15,7 @@
 #include "cli_common.h"
 #include "cli_root.h"
 #include "follow_coordinator.h"
+#include "ld_prune.h"
 #include "ld_stream.h"
 #include "log.h"
 #include "progress.h"
@@ -366,8 +367,7 @@ follow_main_loop(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 	{
 		if (!followDB(copySpecs, streamSpecs))
 		{
-			log_error("Failed to follow changes from source, "
-					  "see above for details");
+			log_error("Follow pipeline failed, see above for details");
 
 			if (asked_to_quit || asked_to_stop || asked_to_stop_fast)
 			{
@@ -719,6 +719,23 @@ followDB(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 	}
 
 	/*
+	 * When prune threshold is configured, start the prune watchdog
+	 * to periodically remove old applied CDC SQLite spool pairs.
+	 */
+	if (streamSpecs->pruneThresholdBytes > 0)
+	{
+		FollowSubProcess *prune = &(streamSpecs->prune);
+
+		if (!follow_start_subprocess(streamSpecs, prune))
+		{
+			log_error("Failed to start the %s process", prune->name);
+
+			(void) follow_exit_early(streamSpecs);
+			return false;
+		}
+	}
+
+	/*
 	 * Close pipe ends which follow is not using. Otherwise the apply process
 	 * which reads from the pipe during replay will never see EOF.
 	 */
@@ -905,6 +922,16 @@ follow_start_catchup(StreamSpecs *specs)
 
 
 /*
+ * follow_start_prune starts a sub-process that prunes old CDC spool files.
+ */
+bool
+follow_start_prune(StreamSpecs *specs)
+{
+	return cdc_prune_loop(specs);
+}
+
+
+/*
  * follow_start_subprocess forks a subprocess and calls the given function.
  */
 bool
@@ -1019,7 +1046,8 @@ follow_wait_subprocesses(StreamSpecs *specs)
 {
 	FollowSubProcess *processArray[] = {
 		&(specs->prefetch),
-		&(specs->catchup)
+		&(specs->catchup),
+		&(specs->prune)
 	};
 
 	int count = sizeof(processArray) / sizeof(processArray[0]);
@@ -1181,8 +1209,57 @@ follow_wait_subprocesses(StreamSpecs *specs)
 		(void) follow_coordinator_handle_messages(&followCoord, specs);
 		(void) follow_coordinator_maybe_cleanup(&followCoord, specs);
 
+		/*
+		 * The prune watchdog runs an infinite sleep loop until signaled.
+		 * Once both receive and apply have exited, ask prune to exit so we
+		 * do not block waiting on it.
+		 */
+		if ((specs->prefetch.pid <= 0 || specs->prefetch.exited) &&
+			(specs->catchup.pid <= 0 || specs->catchup.exited) &&
+			specs->prune.pid > 0 &&
+			!specs->prune.exited)
+		{
+			(void) kill(specs->prune.pid, SIGTERM);
+		}
+
 		/* avoid busy looping */
 		pg_usleep(50 * 1000);
+	}
+
+	/*
+	 * Data-safe backstop for the endpos shutdown race: when apply exited cleanly
+	 * after durably reaching endpos, upstream teardown noise (e.g. EPIPE) must
+	 * not fail the migration.
+	 */
+	if (!success)
+	{
+		FollowSubProcess *catchup = &(specs->catchup);
+
+		bool applyExitedOk =
+			catchup->pid > 0 &&
+			catchup->exited &&
+			catchup->returnCode == 0 &&
+			signal_is_handled(catchup->sig);
+
+		if (applyExitedOk)
+		{
+			if (!follow_get_sentinel(specs, &(specs->sentinel), false))
+			{
+				log_warn("Failed to get sentinel values");
+			}
+
+			if (specs->sentinel.endpos != InvalidXLogRecPtr &&
+				specs->sentinel.endpos <= specs->sentinel.replay_lsn)
+			{
+				log_info("Apply process durably reached endpos %X/%X "
+						 "(replay_lsn %X/%X); treating upstream pipeline "
+						 "teardown as a clean shutdown",
+						 LSN_FORMAT_ARGS(specs->sentinel.endpos),
+						 LSN_FORMAT_ARGS(specs->sentinel.replay_lsn));
+
+				success = true;
+			}
+		}
 	}
 
 	return success;
@@ -1198,7 +1275,8 @@ follow_terminate_subprocesses(StreamSpecs *specs)
 {
 	FollowSubProcess *processArray[] = {
 		&(specs->prefetch),
-		&(specs->catchup)
+		&(specs->catchup),
+		&(specs->prune)
 	};
 	int count = sizeof(processArray) / sizeof(processArray[0]);
 

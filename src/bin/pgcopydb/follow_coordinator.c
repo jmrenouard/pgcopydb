@@ -292,6 +292,16 @@ follow_coordinator_update_sentinel(FollowCoordinator *coord, StreamSpecs *specs)
 bool
 follow_coordinator_maybe_cleanup(FollowCoordinator *coord, StreamSpecs *specs)
 {
+	/*
+	 * When --prune-threshold is configured, the dedicated prune watchdog
+	 * enforces size and min-age thresholds; skip unthresholded cleanup here
+	 * so the two mechanisms do not race or bypass pruneMinAgeSeconds.
+	 */
+	if (specs->pruneThresholdBytes > 0)
+	{
+		return true;
+	}
+
 	const time_t CLEANUP_INTERVAL_SECS = 300;   /* 5 minutes */
 
 	time_t now = time(NULL);

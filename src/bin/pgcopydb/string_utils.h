@@ -39,6 +39,8 @@ bool hexStringToUInt32(const char *str, uint32_t *number);
 
 bool IntervalToString(uint64_t millisecs, char *buffer, size_t size);
 
+bool cli_parse_duration(const char *str, int *seconds);
+
 typedef struct LinesBuffer
 {
 	char *buffer;
@@ -50,6 +52,7 @@ uint64_t countLines(char *buffer);
 bool splitLines(LinesBuffer *lbuf, char *buffer);
 
 void processBufferCallback(const char *buffer, bool error);
+int get_and_reset_ignored_restore_errors(void);
 
 void pretty_print_bytes(char *buffer, size_t size, uint64_t bytes);
 void pretty_print_bytes_per_second(char *buffer, size_t size, uint64_t bytes,
