@@ -115,6 +115,14 @@ EOF
 
 clone_filtered acl_exclude /tmp/acl_exclude.ini
 
+# With pg_dump --exclude-table, excluded tables and their ACL/COMMENT entries
+# are omitted from schema.dump at dump time (only standalone sequences enter
+# the TOC and are filtered by restore-list).
+dump_excluded=$(pg_restore --list /tmp/pgcopydb-acl_exclude/schema/schema.dump \
+    | grep -cE ' (ACL|COMMENT) .*(acl_gone([^_]|$)|column_acl_test)' || true)
+echo "excluded table ACL/COMMENT entries in schema.dump: ${dump_excluded}"
+test "${dump_excluded}" = "0"
+
 psql -At -d "${PGCOPYDB_TARGET_PGURI%/*}/acl_exclude" <<'EOF'
 SELECT 'filtered-out relations on target: ' || count(*)
   FROM pg_class

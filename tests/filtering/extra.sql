@@ -188,3 +188,70 @@ create table schema_name_20_chars.partitioned_identity_listed_1
     partition of schema_name_20_chars.partitioned_identity_listed for values from (0) to (100);
 
 select setval(pg_get_serial_sequence('schema_name_20_chars.partitioned_identity_listed', 'id'), 700000);
+
+--
+-- To test event trigger filtering
+--
+create or replace function foo.evt_trigger_func()
+returns event_trigger language plpgsql as $$
+begin
+  raise notice 'event trigger fired';
+end;
+$$;
+
+create event trigger evt_keep on ddl_command_end execute function foo.evt_trigger_func();
+create event trigger evt_exclude on ddl_command_start execute function foo.evt_trigger_func();
+
+--
+-- To test cross-schema dependency filtering
+-- Objects in non-excluded schemas that reference excluded schemas
+-- should have their cross-schema dependencies filtered out.
+-- Names avoid ^tbl so foo.~/^tbl/ regex filtering remains isolated.
+--
+create schema excluded_test;
+
+create table excluded_test.users (
+    id bigserial primary key,
+    email text
+);
+
+insert into excluded_test.users (id, email) values (1, 'test@example.com');
+
+create or replace function excluded_test.get_uid()
+returns bigint language sql stable as $$ select 1::bigint; $$;
+
+-- Table in foo schema with FK referencing excluded schema
+create table foo.cross_fk_tbl (
+    id bigserial primary key,
+    user_id bigint references excluded_test.users(id)
+);
+
+-- Table to be excluded by table-level filter (referenced by FK below)
+create table foo.ref_target_tbl (
+    id bigserial primary key,
+    name text
+);
+
+-- Table with FK referencing the excluded table above
+create table foo.fk_to_excluded_tbl (
+    id bigserial primary key,
+    ref_id bigint references foo.ref_target_tbl(id)
+);
+
+insert into foo.cross_fk_tbl (id, user_id) values (1, 1);
+
+-- View in foo schema referencing excluded schema
+create view foo.cross_schema_view as select * from excluded_test.users;
+
+-- Table in foo schema with RLS policy referencing excluded schema function
+create table foo.cross_rls_tbl (
+    id bigserial primary key,
+    owner_id bigint
+);
+
+insert into foo.cross_rls_tbl (id, owner_id) values (1, 1);
+
+alter table foo.cross_rls_tbl enable row level security;
+
+create policy cross_schema_policy on foo.cross_rls_tbl
+    using (owner_id = excluded_test.get_uid());

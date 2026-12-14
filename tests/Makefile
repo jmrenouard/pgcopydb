@@ -13,6 +13,14 @@ all: pagila pagila-multi-steps blobs unit filtering extensions \
 	 cdc-pgoutput cdc-filtering-pgoutput \
 	 follow-wal2json follow-9.6 follow-data-only \
 	 follow-pgoutput follow-filtering \
+	 exclude-extension defer-validate-fks follow-defer-validate-fks \
+	 follow-defer-indexes fk-not-valid fk-partition-clone \
+	 skip-row-security skip-publications skip-large-objects skip-vacuum \
+	 resume-vacuum copy-source-reconnect index-target-terminate \
+	 follow-target-reconnect follow-sequence-reset \
+	 cdc-filtering cdc-message-handling cdc-prune \
+	 blob-snapshot-release filtering-standby follow-standby \
+	 pgoutput-privileges \
 	 toc-coverage;
 
 # Unlike every other test target, this needs no docker image and no
@@ -107,6 +115,72 @@ follow-ddl-message-stall: build
 follow-restart: build
 	$(MAKE) -C $@
 
+exclude-extension: build
+	$(MAKE) -C $@
+
+defer-validate-fks: build
+	$(MAKE) -C $@
+
+follow-defer-validate-fks: build
+	$(MAKE) -C $@
+
+follow-defer-indexes: build
+	$(MAKE) -C $@
+
+fk-not-valid: build
+	$(MAKE) -C $@
+
+fk-partition-clone: build
+	$(MAKE) -C $@
+
+skip-row-security: build
+	$(MAKE) -C $@
+
+skip-publications: build
+	$(MAKE) -C $@
+
+skip-large-objects: build
+	$(MAKE) -C $@
+
+skip-vacuum: build
+	$(MAKE) -C $@
+
+resume-vacuum: build
+	$(MAKE) -C $@
+
+copy-source-reconnect: build
+	$(MAKE) -C $@
+
+index-target-terminate: build
+	$(MAKE) -C $@
+
+follow-target-reconnect: build
+	$(MAKE) -C $@
+
+follow-sequence-reset: build
+	$(MAKE) -C $@
+
+cdc-filtering: build
+	$(MAKE) -C $@
+
+cdc-message-handling: build
+	$(MAKE) -C $@
+
+cdc-prune: build
+	$(MAKE) -C $@
+
+blob-snapshot-release: build
+	$(MAKE) -C $@
+
+filtering-standby: build
+	$(MAKE) -C $@
+
+follow-standby: build
+	$(MAKE) -C $@
+
+pgoutput-privileges: build
+	$(MAKE) -C $@
+
 # Benchmark, not a pass/fail test -- not part of the CI matrix, run it
 # locally to measure apply throughput under a burst of small transactions.
 benchmark-apply: build
@@ -154,5 +228,13 @@ clean-images:
 .PHONY: follow-wal2json follow-9.6
 .PHONY: follow-endpos-tail follow-endpos-quiet-tail follow-ddl-message-stall
 .PHONY: follow-restart
+.PHONY: exclude-extension defer-validate-fks follow-defer-validate-fks
+.PHONY: follow-defer-indexes fk-not-valid fk-partition-clone
+.PHONY: skip-row-security skip-publications skip-large-objects skip-vacuum
+.PHONY: resume-vacuum copy-source-reconnect index-target-terminate
+.PHONY: follow-target-reconnect follow-sequence-reset
+.PHONY: cdc-filtering cdc-message-handling cdc-prune
+.PHONY: blob-snapshot-release filtering-standby follow-standby
+.PHONY: pgoutput-privileges
 .PHONY: benchmark-apply
 .PHONY: timescaledb citus
