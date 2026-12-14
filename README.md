@@ -15,6 +15,15 @@ This `advanced-features` branch is built on top of [`dimitri/pgcopydb` `main`](h
 | [`dimitri/pgcopydb#1095`](https://github.com/dimitri/pgcopydb/pull/1095) — [`igo-git/pgcopydb` (`ifedorov/fix_summary_18`)](https://github.com/igo-git/pgcopydb/tree/ifedorov/fix_summary_18) | **Igor Fedorov** ([@igo-git](https://github.com/igo-git)) | Fix multiplied `transmitted bytes` and `copy duration` in the per-table summary when tables are split via `--split-tables-larger-than` + unit test `tests/unit/script/15-split-summary-bytes.sh`. |
 | RHEL 8 & RHEL 9 Packaging — [`jmrenouard/pgcopydb` (`advanced-features`)](https://github.com/jmrenouard/pgcopydb/tree/advanced-features) | **Jean-Marie Renouard** ([@jmrenouard](https://github.com/jmrenouard)) | Docker build definitions and scripts (`Dockerfile.rhel8`, `Dockerfile.rhel9`, `build_rhel8.sh`, `build_rhel9.sh`) and pre-built verified x86_64 binaries (`pgcopydb-rhel8`, `pgcopydb-rhel9`). |
 
+### Container Test & Binary Verification Results
+
+All checks below ran inside Docker containers against commit `016bc1e` (`0.18.40.g016bc1e`, `PGVERSION=16`):
+
+- **Docker test suite (`47 / 47` passed, exit `0`)**: `tests/toc-coverage/check.sh` and all 46 `tests/Makefile` Docker Compose suites passed (`pagila`, `pagila-multi-steps`, `blobs`, `unit` including `12-version-parsing`, `13-split-resume`, `14-cli-bytes-parsing`, `15-split-summary-bytes`, all upstream `cdc-*`/`follow-*` suites, and all 22 PlanetScale suites).
+- **Code hygiene & C style**: `sh ./ci/banned.h.sh` and `citus_indent --check` (`citus/stylechecker:no-py`) passed (`exit 0`).
+- **RHEL 8 & RHEL 9 container binaries**: `./pgcopydb-rhel8` (`rockylinux:8`, GCC 8.5.0) and `./pgcopydb-rhel9` (`rockylinux:9`, GCC 11.5.0) verified with `file`, `ldd` (0 missing runtime dependencies), `--version` (`0.18.39.g474d8660`, non-dirty), `--help`, and `toc-coverage` (`exit 0`).
+- **Full report**: [CONTAINER_TEST_RESULTS.md](CONTAINER_TEST_RESULTS.md).
+
 ## Introduction
 
 pgcopydb is a tool that automates running `pg_dump | pg_restore` between two
