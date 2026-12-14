@@ -1,0 +1,6 @@
+table_1 split partcount > 1: ok
+table_1 summary.json network.bytes matches sqlite summary sum: ok
+table_1 summary.json duration matches sqlite summary sum: ok
+tsv unsplit partcount <= 1: ok
+tsv summary.json network.bytes matches sqlite summary sum: ok
+tsv summary.json duration matches sqlite summary sum: ok
