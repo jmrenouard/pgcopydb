@@ -16,6 +16,9 @@ COPY . /pgcopydb
 
 ENV PATH=/usr/pgsql-${PGVERSION}/bin:$PATH
 
-RUN rm -f version GIT-VERSION-FILE && make -s version && make -s clean && make -s -j$(nproc) bin
+RUN git config --global --add safe.directory /pgcopydb && \
+    git checkout HEAD -- .github && \
+    rm -f version GIT-VERSION-FILE && \
+    make -s version && make -s clean && make -s -j$(nproc) bin
 
 CMD ["./src/bin/pgcopydb/pgcopydb", "--version"]
