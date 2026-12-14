@@ -48,3 +48,22 @@ begin;
 update public.payment set amount = 11.99 where amount = 11.95;
 
 commit;
+
+-- Exercise pgoutput REPLICA IDENTITY FULL UPDATE and DELETE on PK-less json/jsonb rows.
+-- Runs idempotently across multiple dml.sql batches.
+begin;
+
+delete from full_identity_json_test;
+
+insert into full_identity_json_test (id, payload, payloadb) values
+    (1, '{"k": "one", "n": 1}', '{"k": "one", "n": 1}'),
+    (2, '{"k": "two", "n": 2}', '{"k": "two", "n": 2}');
+
+update full_identity_json_test
+   set payload = '{"k": "one-updated", "n": 10}',
+       payloadb = '{"k": "one-updated", "n": 10}'
+ where id = 1;
+
+delete from full_identity_json_test where id = 2;
+
+commit;

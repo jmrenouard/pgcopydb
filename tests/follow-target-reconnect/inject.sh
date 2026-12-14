@@ -135,16 +135,25 @@ fi
 # that the other process in the pgcopydb service is done before exiting
 # here.
 #
+lsn_lt() {
+    local ahi alo bhi blo apad bpad
+    IFS=/ read -r ahi alo <<< "${1:-0/0}"
+    IFS=/ read -r bhi blo <<< "${2:-0/0}"
+    printf -v apad '%08X%08X' "0x${ahi:-0}" "0x${alo:-0}"
+    printf -v bpad '%08X%08X' "0x${bhi:-0}" "0x${blo:-0}"
+    [ "${apad}" \< "${bpad}" ]
+}
+
 flushlsn="0/0"
 
 deadline=$(($(date +%s) + 120))
-while [ ${flushlsn} \< ${endpos} ]
+while lsn_lt "${flushlsn}" "${endpos}"
 do
     if [ $(date +%s) -gt ${deadline} ]; then
         echo "TIMEOUT: pgcopydb did not reach endpos ${endpos} within 120s (at ${flushlsn})"
         exit 1
     fi
-    flushlsn=`pgcopydb stream sentinel get --flush-lsn 2>/dev/null`
+    flushlsn=$(pgcopydb stream sentinel get --flush-lsn 2>/dev/null || echo "0/0")
     sleep 1
 done
 

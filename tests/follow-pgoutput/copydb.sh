@@ -43,6 +43,16 @@ for tbl in actor film category address; do
   test "${src_count}" -eq "${tgt_count}"
 done
 
+# Verify PK-less REPLICA IDENTITY FULL json/jsonb UPDATE and DELETE replication.
+src_json=$(psql -AtqX -d ${PGCOPYDB_SOURCE_PGURI} \
+  -c "select id || '|' || (payload::text) || '|' || (payloadb->>'k') from full_identity_json_test order by id")
+tgt_json=$(psql -AtqX -d ${PGCOPYDB_TARGET_PGURI} \
+  -c "select id || '|' || (payload::text) || '|' || (payloadb->>'k') from full_identity_json_test order by id")
+echo "source full_identity_json_test: ${src_json}"
+echo "target full_identity_json_test: ${tgt_json}"
+test "${tgt_json}" = '1|{"k": "one-updated", "n": 10}|one-updated'
+test "${src_json}" = "${tgt_json}"
+
 #
 # Verify the DDL message was actually applied to the target database: the
 # "note" column must exist on the target's "rental" table (added by the

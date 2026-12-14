@@ -12,3 +12,15 @@ alter table payment_p2022_05 replica identity full;
 alter table payment_p2022_06 replica identity full;
 alter table payment_p2022_07 replica identity full;
 commit;
+
+-- PK-less REPLICA IDENTITY FULL table with json and jsonb columns to verify
+-- pgoutput UPDATE and DELETE WHERE-clause generation for json/jsonb.
+begin;
+create table if not exists full_identity_json_test
+(
+    id bigint not null,
+    payload json not null,
+    payloadb jsonb not null
+);
+alter table full_identity_json_test replica identity full;
+commit;

@@ -1,0 +1,5 @@
+--prune-threshold 10KB: rejected (exit 1)
+--prune-threshold 10XZ: rejected (exit 1)
+--prune-threshold 100000EB: rejected (exit 1)
+--prune-threshold 18446744073709551615GB: rejected (exit 1)
+--max-replaydb-size 10XZ: rejected (exit 1)
